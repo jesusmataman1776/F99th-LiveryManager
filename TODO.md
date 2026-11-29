@@ -14,3 +14,8 @@
 - [x] Build and launch initial Windows development executable
 - [ ] Qualify production executable
 - [ ] F99th Livery Publisher (administrator utility): validate livery directories, create ZIP packages, calculate SHA-256 and size, manage Drive uploads, update package versions and publish manifest last; authenticate editors and preserve previous releases.
+
+- [x] Publisher CLI: prepare verified ZIP and candidate manifest
+- [ ] Publisher regression test execution
+- [ ] Publisher GUI and authenticated upload, cloud concurrency control and publication log
+- [x] Operator-reported Hornet update to 1.0.1 and backup presence
