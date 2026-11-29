@@ -1,0 +1,14 @@
+{
+  "repository": "F99th",
+  "manifest_version": 1,
+  "aircraft": [
+    {
+      "name": "F-16C Viper",
+      "folder": "F-16C_50",
+      "version": "1.0.0",
+      "file_id": "REPLACE_WITH_DRIVE_FILE_ID",
+      "sha256": "REPLACE_WITH_SHA256",
+      "enabled": false
+    }
+  ]
+}
