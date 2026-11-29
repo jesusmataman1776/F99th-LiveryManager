@@ -1,0 +1,98 @@
+{
+  "manifest_version": 1,
+  "repository": "F99th Liveries",
+  "revision": 1,
+  "drive_root_id": "178hXODNzTZNRe1hNR3mgiOnK27Qqz2Mh",
+  "aircraft": [
+    {
+      "aircraft_id": "a10c2",
+      "name": "A-10C II",
+      "folder": "A-10C_2",
+      "drive_folder_id": "19qbuz_66GHytgu9JONsYJCbojSwL7qyt",
+      "install_targets": [
+        "A-10C_2"
+      ],
+      "targets_verified": false,
+      "visible": true,
+      "enabled": false,
+      "packages": []
+    },
+    {
+      "aircraft_id": "ah64d",
+      "name": "AH-64D Apache",
+      "folder": "AH-64D",
+      "drive_folder_id": "1l8tj_SD6v5PozJm3dnv7R60TkpPIlpnN",
+      "install_targets": [
+        "AH-64D_BLK_II"
+      ],
+      "targets_verified": false,
+      "visible": true,
+      "enabled": false,
+      "packages": []
+    },
+    {
+      "aircraft_id": "ch47f",
+      "name": "CH-47F Chinook",
+      "folder": "CH-47F",
+      "drive_folder_id": "1Lu46HaOdR7V72J2n24Z-4JILF0xA6Nfl",
+      "install_targets": [
+        "CH-47Fbl1"
+      ],
+      "targets_verified": false,
+      "visible": true,
+      "enabled": false,
+      "packages": []
+    },
+    {
+      "aircraft_id": "f5e2024",
+      "name": "F-5E Remastered",
+      "folder": "F-5E 2024",
+      "drive_folder_id": "1y1jerUefYUEBoe5P5ZowCCfnGLk3_rki",
+      "install_targets": [],
+      "targets_verified": false,
+      "visible": true,
+      "enabled": false,
+      "packages": []
+    },
+    {
+      "aircraft_id": "f14",
+      "name": "F-14 Tomcat",
+      "folder": "F14",
+      "drive_folder_id": "1YI0Y0AnJFKCUdTQsiWYvd5g5l-_a4wxN",
+      "install_targets": [
+        "F-14A-135-GR",
+        "F-14B"
+      ],
+      "targets_verified": false,
+      "visible": true,
+      "enabled": false,
+      "packages": []
+    },
+    {
+      "aircraft_id": "f16c",
+      "name": "F-16C Viper",
+      "folder": "F-16C",
+      "drive_folder_id": "1bQUjBEC-ryJUVKKZiQHUMRK3sHx6M3YI",
+      "install_targets": [
+        "F-16C_50"
+      ],
+      "targets_verified": false,
+      "visible": true,
+      "enabled": false,
+      "packages": []
+    },
+    {
+      "aircraft_id": "fa18c",
+      "name": "F/A-18C Hornet",
+      "folder": "FA-18C",
+      "drive_folder_id": "1Q9JiyuMoUX0UjGf4zquPJehmoxs6k0Vr",
+      "install_targets": [
+        "FA-18C_hornet"
+      ],
+      "targets_verified": false,
+      "visible": true,
+      "enabled": false,
+      "packages": []
+    }
+  ]
+}
