@@ -9,3 +9,6 @@ Operator screenshot confirms Hornet installed version 1.0.1 matches available ve
 
 ## Backup verification — 004
 Operator confirmed the transaction backup directory contains the previous Hornet livery after the 1.0.1 update. Backup creation passes operator inspection. Byte-level backup integrity, restoration and failure-induced rollback remain unverified.
+
+## Publisher-to-Manager distribution test
+Publisher v0.2.0-dev built and launched; operator screenshots confirm OAuth connection, manifest revision 3 retrieval, package preparation and successful publication of Hornet 1.0.2 with manifest revision 4 readback. Drive listing confirmed new ZIP and retained previous packages. Manager v0.3.0-dev screenshot confirms 1.0.2 installed and Current, automatic updates enabled. Exact automatic trigger and post-update DCS visual check remain to be confirmed. Hourly timing, failure rollback, multi-publisher concurrency, other aircraft and security qualification remain open.
