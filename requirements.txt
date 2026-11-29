@@ -1,0 +1,3 @@
+# Catalog preview uses only Python standard library (Tkinter).
+# Optional Windows packaging tool:
+pyinstaller>=6,<7
