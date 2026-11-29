@@ -5,7 +5,9 @@
 - [ ] Verify Drive member access and DCS target mappings
 - [x] Implement initial manual package downloads, staging, backup, rollback and version tracking
 - [ ] Execute installer regression tests and Windows integration tests
-- [ ] Verify large-file Drive download and authentication handling; add recovery UI and persistent logs
-- [ ] Implement scheduled update checks and DCS-running guard
+- [ ] Verify large-file Drive download and authentication handling; add recovery UI; verify persistent logs
+- [x] Implement in-application startup and hourly update checks, opt-in installation, version planning and DCS-running guard
+- [ ] Test automatic updates, deferral and failure handling on Windows
+- [ ] Add Windows startup scheduling and closed-application update support
 - [ ] Build and test Windows executable
 - [ ] F99th Livery Publisher (administrator utility): validate livery directories, create ZIP packages, calculate SHA-256 and size, manage Drive uploads, update package versions and publish manifest last; authenticate editors and preserve previous releases.
