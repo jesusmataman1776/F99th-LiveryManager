@@ -1,0 +1,3 @@
+# Catalog preview test procedure
+Run python app.py from a Windows checkout with Python and Tkinter installed.
+The application attempts a read-only Google Drive download of the manifest. Private access or Google interstitial responses may prevent this. Use Open local manifest and select config/manifest.json to test offline. Expect seven aircraft, each Not released. Select aircraft, save, restart and reload the catalog. Verify selections persist. Test an invalid JSON file and an unsupported manifest version. No files are installed or downloaded except the catalog. Do not distribute as a production updater until package validation, access and installation tests pass.
