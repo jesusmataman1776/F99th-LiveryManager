@@ -1,4 +1,5 @@
-"""F99th Livery Manager — catalog preview, v0.1.0-dev."""
+"""F99th Livery Manager — catalog preview, v0.2.0-dev."""
+from installer import install
 import json
 import re
 import os
@@ -47,17 +48,19 @@ def remote_catalog():
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("F99th Livery Manager | v0.1.0-dev")
+        self.title("F99th Livery Manager | v0.2.0-dev")
         self.geometry("680x510")
         self.minsize(520,400)
         self.selected = {}
+        self.catalog = None
+        self.remote = False
         self.saved = set()
         try:
             self.saved = set(json.loads(STATE.read_text(encoding="utf-8")).get("selected", []))
         except (OSError, ValueError, TypeError):
             pass
         ttk.Label(self,text="F99TH LIVERY MANAGER",font=("Segoe UI",20,"bold")).pack(pady=(16,4))
-        ttk.Label(self,text="Catalog preview — installation not implemented").pack()
+        ttk.Label(self,text="Manual installation — development build").pack()
         bar = ttk.Frame(self)
         bar.pack(fill="x",padx=20,pady=12)
         self.refresh = ttk.Button(bar,text="Refresh Google Drive",command=self.load_remote)
@@ -69,9 +72,14 @@ class App(tk.Tk):
         ttk.Label(self,textvariable=self.status,wraplength=630).pack(fill="x",padx=20)
         self.rows = ttk.Frame(self)
         self.rows.pack(fill="both",expand=True,padx=20,pady=10)
+        self.install_button = ttk.Button(self,text="Install / update selected",command=self.install_selected,state="disabled")
+        self.install_button.pack(pady=8)
         self.load_remote()
 
     def render(self,data,source):
+        self.catalog = data
+        self.remote = source == "Google Drive"
+        self.install_button.configure(state="normal" if self.remote else "disabled")
         self.saved.update(k for k,v in self.selected.items() if v.get())
         self.saved.difference_update(k for k,v in self.selected.items() if not v.get())
         for w in self.rows.winfo_children(): w.destroy()
@@ -85,10 +93,12 @@ class App(tk.Tk):
             row.pack(fill="x",pady=4)
             ttk.Checkbutton(row,text=a["name"],variable=v).pack(side="left")
             available = a["enabled"] and a["targets_verified"] and bool(a["packages"])
-            ttk.Label(row,text="Listed — installer pending" if available else "Not released").pack(side="right")
+            ttk.Label(row,text="Available" if available else "Not released").pack(side="right")
         self.status.set(f"{source} | Manifest revision {data.get('revision','?')}")
 
     def load_remote(self):
+        self.remote = False
+        self.install_button.configure(state="disabled")
         self.refresh.state(["disabled"])
         self.local.state(["disabled"])
         self.status.set("Reading Google Drive manifest...")
@@ -117,6 +127,39 @@ class App(tk.Tk):
             self.render(data,"Local preview")
         except Exception as exc:
             messagebox.showerror("Invalid manifest",str(exc))
+
+    def install_selected(self):
+        if not self.remote or not self.catalog: return
+        jobs = [(a,p) for a in self.catalog["aircraft"]
+                if a["visible"] and a["enabled"] and a["targets_verified"]
+                and a["aircraft_id"] in self.selected and self.selected[a["aircraft_id"]].get()
+                for p in a["packages"]]
+        if not jobs:
+            messagebox.showinfo("Installation","No released packages selected.")
+            return
+        profile = filedialog.askdirectory(title="Select active DCS Saved Games profile",initialdir=str(Path.home()/"Saved Games"))
+        if not profile: return
+        if not messagebox.askyesno("Confirm",f"Close DCS. Install {len(jobs)} package(s) into {profile}/Liveries?"): return
+        self.install_button.configure(state="disabled")
+        self.refresh.state(["disabled"])
+        self.local.state(["disabled"])
+        self.protocol("WM_DELETE_WINDOW",lambda: messagebox.showinfo("Installation","Wait for installation to finish."))
+        self.status.set("Installing selected packages...")
+        def worker():
+            results=[]
+            for a,p in jobs:
+                try: results.append(a["name"]+": "+install(a,p,profile))
+                except Exception as exc: results.append(a["name"]+": FAILED — "+str(exc))
+            self.after(0,lambda: self.install_finished(results))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def install_finished(self,results):
+        self.refresh.state(["!disabled"])
+        self.local.state(["!disabled"])
+        self.install_button.configure(state="normal" if self.remote else "disabled")
+        self.protocol("WM_DELETE_WINDOW",self.destroy)
+        self.status.set("Installation sequence finished. Review results.")
+        messagebox.showinfo("Package results","\n".join(results))
 
     def save(self):
         self.saved.update(k for k,v in self.selected.items() if v.get())
