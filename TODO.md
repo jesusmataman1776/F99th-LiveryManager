@@ -17,5 +17,7 @@
 
 - [x] Publisher CLI: prepare verified ZIP and candidate manifest
 - [ ] Publisher regression test execution
-- [ ] Publisher GUI and authenticated upload, cloud concurrency control and publication log
+- [x] Initial Publisher GUI, OAuth upload and publication logging source
+- [ ] Publisher OAuth configuration, Windows build and end-to-end tests
+- [ ] Add atomic concurrency control, isolated test catalog selection and large-file download support
 - [x] Operator-reported Hornet update to 1.0.1 and backup presence
