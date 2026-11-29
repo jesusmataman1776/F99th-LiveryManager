@@ -4,10 +4,13 @@
 - [x] Initial desktop catalog interface and manifest reader
 - [ ] Verify Drive member access and DCS target mappings
 - [x] Implement initial manual package downloads, staging, backup, rollback and version tracking
-- [ ] Execute installer regression tests and Windows integration tests
+- [x] Initial Windows compilation and installer regression tests (build #1)
+- [x] Operator-reported Hornet 1.0.0 download, installation and DCS operation
+- [ ] Complete remaining Windows integration tests
 - [ ] Verify large-file Drive download and authentication handling; add recovery UI; verify persistent logs
 - [x] Implement in-application startup and hourly update checks, opt-in installation, version planning and DCS-running guard
 - [ ] Test automatic updates, deferral and failure handling on Windows
 - [ ] Add Windows startup scheduling and closed-application update support
-- [ ] Build and test Windows executable
+- [x] Build and launch initial Windows development executable
+- [ ] Qualify production executable
 - [ ] F99th Livery Publisher (administrator utility): validate livery directories, create ZIP packages, calculate SHA-256 and size, manage Drive uploads, update package versions and publish manifest last; authenticate editors and preserve previous releases.
