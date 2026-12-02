@@ -14,6 +14,7 @@ from urllib.parse import urlencode, urlsplit
 import requests
 from flask import Flask, request, jsonify, redirect, abort, g
 from auth_policy import GUILD_ID, POLICY, member_allowed
+from quarantine import Quarantine, Rejected, Busy, Limits
 
 API = "https://discord.com/api/v10"
 FLOW_TTL = 300
@@ -21,7 +22,7 @@ SESSION_TTL = 3600
 RATE_WINDOW = 60
 GLOBAL_LIMIT = 600
 RATE_LIMITS = {"start": 10, "browser": 20, "oauth_callback": 20,
-               "finish": 30, "check": 60, "logout": 30}
+               "finish": 30, "check": 60, "logout": 30, "upload": 3}
 BEARER = re.compile(r"[A-Za-z0-9_-]{32,256}")
 
 def create_app(clock=None):
@@ -34,6 +35,11 @@ def create_app(clock=None):
     callback = base + "/auth/callback"
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 4096
+    root = os.environ.get("F99TH_QUARANTINE_DIR")
+    uploader_ids = frozenset(x.strip() for x in os.environ.get("F99TH_UPLOAD_DISCORD_IDS","").split(",") if x.strip())
+    if any(not re.fullmatch(r"[0-9]{1,22}",x) for x in uploader_ids):
+        raise ValueError("Invalid uploader allowlist")
+    quarantine = Quarantine(root) if root else None
     flows, states, sessions = {}, {}, {}
     lock = threading.RLock()
     now = clock or time.monotonic
@@ -208,6 +214,65 @@ def create_app(clock=None):
                     audit("session_revoked", discord_id=s["discord_id"], reason="verification_failed")
             return jsonify(authorized=False,policy=POLICY),403
 
+    def upload_identity(key):
+        with lock:
+            purge()
+            session = sessions.get(key)
+        if not session:
+            abort(401)
+        g.discord_id = session["discord_id"]
+        try:
+            ident = verify(session["access"],session["discord_id"])
+        except Exception:
+            with lock:
+                if sessions.pop(key,None) is not None:
+                    audit("session_revoked",discord_id=session["discord_id"],reason="verification_failed")
+            abort(403)
+        with lock:
+            if sessions.get(key) is not session or session["expires"]<=now():
+                abort(401)
+            if ident not in uploader_ids:
+                abort(403)
+        return session, ident
+
+    @app.post("/uploads")
+    def upload():
+        key = bearer_key()
+        session, ident = upload_identity(key)
+        if quarantine is None:
+            abort(503)
+        request.max_content_length = quarantine.limits.archive
+        length = request.content_length
+        if request.content_type != "application/zip" or request.headers.get("Content-Encoding"):
+            abort(415)
+        if length is None:
+            abort(411)
+        if not 0 < length <= quarantine.limits.archive:
+            abort(413)
+        checksum = request.headers.get("X-Content-SHA256","")
+        if not re.fullmatch(r"[0-9a-f]{64}",checksum):
+            abort(400)
+        try:
+            with quarantine.stage(request.stream,length,checksum) as commit:
+                # Recheck Discord after validation; serialize final acceptance with logout.
+                current, verified = upload_identity(key)
+                with lock:
+                    if current is not session or verified != ident or sessions.get(key) is not session or session["expires"]<=now():
+                        abort(401)
+                    receipt = commit(verified)
+                    audit("upload_quarantined",discord_id=verified,upload_id=receipt["upload_id"],
+                          sha256=receipt["sha256"],size_bytes=receipt["size_bytes"])
+            return jsonify(receipt),202
+        except Rejected as exc:
+            audit("upload_rejected",discord_id=ident,reason=str(exc))
+            return jsonify(error=str(exc)),400
+        except Busy as exc:
+            audit("upload_unavailable",discord_id=ident,reason=str(exc))
+            return jsonify(error=str(exc)),503
+        except OSError:
+            audit("upload_storage_failure",discord_id=ident)
+            return jsonify(error="quarantine unavailable"),503
+
     @app.post("/auth/logout")
     def logout():
         key = bearer_key()
@@ -232,4 +297,4 @@ if __name__=="__main__":
         handler.setFormatter(logging.Formatter("%(asctime)sZ %(levelname)s %(message)s"))
         handler.formatter.converter = time.gmtime
         app.logger.addHandler(handler)
-    serve(app,host="127.0.0.1",port=8766,threads=4)
+    serve(app,host="127.0.0.1",port=8766,threads=4,max_request_body_size=Limits().archive,connection_limit=32,channel_timeout=60)

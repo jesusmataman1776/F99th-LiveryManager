@@ -3,27 +3,31 @@ import json
 import os
 import queue
 import threading
+import webbrowser
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from publisher import prepare
-from publisher_drive import connect, catalog, publish
+from publisher_drive import connect, catalog
+from discord_gate import Gate
+from publisher_upload import submit
 from updater import logger
 
 class PublisherApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("F99th Livery Publisher | v0.2.0-dev")
+        self.title("F99th Livery Publisher | v0.4.0-dev")
         self.geometry("850x620")
         self.minsize(700,550)
         self.service=None
         self.data=None
         self.release=None
+        self.gate=None
         self.busy=False
         self.events=queue.Queue()
-        self.log=logger(Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"F99th"/"Publisher"/"publication.log")
+        self.log=logger(Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"F99th"/"Publisher"/"quarantine-development.log")
         ttk.Label(self,text="F99TH LIVERY PUBLISHER",font=("Segoe UI",21,"bold")).pack(pady=15)
-        ttk.Label(self,text="Administrator release preparation and publication").pack()
+        ttk.Label(self,text="Development quarantine submission only").pack()
         body=ttk.Frame(self,padding=20)
         body.pack(fill="both",expand=True)
         body.columnconfigure(1,weight=1)
@@ -57,10 +61,13 @@ class PublisherApp(tk.Tk):
         button(5,"Browse",lambda:self.browse(self.source))
         button(6,"Browse",lambda:self.browse(self.output))
         self.prepare_btn=button(8,"Prepare ZIP",self.prepare_release,1)
-        self.publish_btn=button(9,"Publish prepared release",self.publish_release,1)
+        self.login_btn=button(9,"Discord sign-in",self.begin_discord,0)
+        self.finish_btn=button(9,"Complete sign-in",self.finish_discord,2)
+        self.publish_btn=button(9,"Submit to quarantine",self.submit_release,1)
+        self.logout_btn=button(11,"Discord sign-out",self.logout_discord,2)
         self.status=tk.StringVar(value="Connect using a Google Desktop OAuth client JSON.")
         ttk.Label(body,textvariable=self.status,wraplength=760).grid(row=10,column=0,columnspan=3,sticky="w",pady=15)
-        self.publish_btn.state(["disabled"])
+        self.sync_auth()
         self.protocol("WM_DELETE_WINDOW",self.close)
         self.after(100,self.poll)
     def browse(self,var):
@@ -86,7 +93,7 @@ class PublisherApp(tk.Tk):
                 self.status.set(error)
                 messagebox.showerror("Operation failed",error)
             else: done(value)
-            self.publish_btn.state(["!disabled"] if self.release else ["disabled"])
+            self.sync_auth()
         except queue.Empty: pass
         self.after(100,self.poll)
     def connect_drive(self):
@@ -125,22 +132,67 @@ class PublisherApp(tk.Tk):
         self.run_task(lambda:prepare(*args),self.prepared)
     def prepared(self,path):
         self.release=path
-        self.status.set("Prepared: "+str(path)+" | review release-draft.json before publishing.")
+        self.status.set("Prepared: "+str(path)+" | review release-draft.json before submission.")
         self.log.info("Prepared %s",path)
-    def publish_release(self):
-        if not self.release or not self.service: return
-        draft=json.loads((self.release/"release-draft.json").read_text(encoding="utf-8"))
-        p=draft["package"]
-        if not messagebox.askyesno("Publish live release",f"Publish {draft['aircraft_id']} / {p['package_id']} version {p['version']} to the LIVE repository? Selected members may install it automatically. Confirm no other publisher is active."): return
-        service,release,data=self.service,self.release,self.data
+    def sync_auth(self):
+        token = bool(self.gate and self.gate.token)
+        flow = bool(self.gate and self.gate.flow)
+        for button,enabled in ((self.login_btn,not token),(self.finish_btn,flow and not token),
+                               (self.publish_btn,token and self.release is not None),
+                               (self.logout_btn,token or flow)):
+            button.state(["!disabled"] if enabled and not self.busy else ["disabled"])
+
+    def begin_discord(self):
+        try:
+            self.gate=Gate(os.environ.get("F99TH_AUTH_URL",""))
+        except Exception:
+            self.status.set("Configure the trusted HTTPS development authentication service.")
+            return
+        self.run_task(self.gate.start,self.open_login)
+
+    def open_login(self,url):
+        webbrowser.open(url)
+        self.status.set("Complete Discord login in the browser, then select Complete sign-in.")
+
+    def finish_discord(self):
+        if self.gate:
+            self.run_task(self.gate.finish,lambda _:self.status.set("Discord verified; uploader allowlist checked by server on submission."))
+
+    def logout_discord(self):
+        gate=self.gate
+        self.gate=None
+        self.sync_auth()
+        if gate:
+            def revoke():
+                try:
+                    gate.logout()
+                    return "Signed out"
+                except Exception:
+                    return "Signed out locally; server revocation unconfirmed"
+            self.run_task(revoke,self.status.set)
+
+    def submit_release(self):
+        if not self.release or not self.gate or not self.gate.token:
+            return
+        release=self.release
+        gate=self.gate
+        if not messagebox.askyesno("Quarantine only","Submit prepared ZIP for inspection? This does not publish a livery."):
+            return
+        def work():
+            draft=json.loads((release/"release-draft.json").read_text(encoding="utf-8"))
+            package=draft["package"]
+            from publisher import digest
+            archive=release/f"{package['package_id']}-{package['version']}.zip"
+            if archive.stat().st_size!=package["size_bytes"] or digest(archive)!=package["sha256"]:
+                raise ValueError("Prepared archive changed; prepare again")
+            return submit(gate,archive)
+        self.run_task(work,self.quarantined)
+
+    def quarantined(self,receipt):
         self.release=None
-        self.status.set("Uploading and verifying package before manifest publication...")
-        self.run_task(lambda:publish(service,release,data,self.log),self.published)
-    def published(self,data):
-        self.data=data
-        self.auth.set("Connected | manifest revision "+str(data["revision"]))
-        self.status.set("Publication verified. Live catalog updated.")
-        messagebox.showinfo("Publication complete","Manifest revision "+str(data["revision"])+" verified.")
+        self.status.set("Quarantined; pending scan. Receipt "+receipt["upload_id"])
+        self.log.info("Quarantined upload %s",receipt["upload_id"])
+        messagebox.showinfo("Quarantine receipt","Package accepted for inspection only. No publication occurred.")
 
 if __name__=="__main__":
     PublisherApp().mainloop()

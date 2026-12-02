@@ -3,7 +3,7 @@
 **Document ID:** F99-LM-UM-001  
 **Revision:** 0.1  
 **Date:** 2026-12-02  
-**Applicability:** Manager v0.4.0-dev (Qt), legacy Manager v0.3.0-dev, Publisher v0.2.0-dev  
+**Applicability:** Manager v0.4.0-dev (Qt), legacy Manager v0.3.0-dev, Publisher v0.4.0-dev (quarantine), legacy Publisher v0.2.0-dev
 **Status:** Development reference — not a production release authorization.
 
 ## 1. Purpose and scope
@@ -89,41 +89,17 @@ This section is retained for controlled testing of the earlier build only. It is
 
 The legacy client checks at launch and every 60 minutes while open. **Automatic updates (opt-in)** is off by default. Enable it only for approved testing after verification of the test catalog and profile. A profile change disables automatic installation. If DCS is running, installation is deferred until a later check or manual refresh. Closing the application stops scheduled checks. **Open local manifest** is a preview function and cannot install packages. Windows startup integration and unattended-update qualification remain pending.
 
-## 5. Publisher — administrator development procedure
+## 5. Publisher ? v0.4.0 development quarantine
 
-### 5.1 Access and restrictions
+The new development Publisher cannot publish directly to Drive. The existing Drive connection reads the catalog only. Legacy executables and existing cloud access permissions remain unchanged.
 
-The current Publisher v0.2.0-dev uses Google Drive desktop OAuth and can write to the live repository in its existing configuration. Its Drive scope is broad. It is not protected by the new Discord gate and is not qualified for secure production publication. The future secure Publisher must enforce F99th membership, an eligible role, and explicit publisher authorization on the server. The current authentication backend denies publisher authorization until secure upload enforcement exists.
+1. Connect to the read-only catalog, select the verified aircraft target, and prepare the ZIP.
+2. Configure the trusted HTTPS development authentication origin, then select Discord sign-in and complete the browser flow.
+3. Select Complete sign-in. The server separately checks its uploader allowlist on every submission.
+4. Select Submit to quarantine. Review the confirmation and retain the receipt ID.
+5. A successful submission is quarantined pending scan, not published. Do not install or distribute it.
 
-**WARNING:** Do not select **Publish prepared release** against the live catalog during development tests. Obtain a separately approved disposable catalog and repository before conducting a publication test. Use one authorized operator at a time. Do not use personal cloud credentials, share tokens, or commit OAuth files to GitHub.
-
-### 5.2 Prepare the livery package
-
-1. Start F99th Livery Publisher.
-2. In an administrator-approved development configuration, select **Connect Google Drive**. Select the supplied Desktop OAuth client JSON and complete browser authorization with the approved squadron account.
-3. Confirm connection and the displayed manifest revision.
-4. Select **Aircraft** and a verified **DCS target**. If no target is available, stop and request target qualification.
-5. Enter or verify the **Package ID**. For an existing package, retain its identity.
-6. Enter a **New version** greater than the existing version. Do not reuse a version for different contents.
-7. Select **Source folder**. Use a single livery folder containing `description.lua` and required textures, or a parent containing individual livery folders. Do not include unrelated files or extra archive wrappers.
-8. Select a separate **Output folder**. Enter **Release notes** describing the change.
-9. Select **Prepare ZIP**.
-10. Review the generated archive and `release-draft.json`. Confirm aircraft target, folder structure, version, package size, checksum and notes. Check the livery in DCS before approval.
-
-For offline CLI preparation and finalization, see [PUBLISHER.md](PUBLISHER.md). The CLI is not an uploader.
-
-### 5.3 Controlled test publication
-
-Perform this procedure only after an administrator confirms the disposable test configuration, package review and permission to publish. The current source points to the live catalog by default; do not assume a test repository is active.
-
-1. Confirm that no other publisher or catalog editor is active.
-2. Select **Publish prepared release** only after confirming the intended repository. Read the dialog carefully; the existing application warns that it is a LIVE release.
-3. Confirm the package and version only if the configured destination and authorization have been independently verified for the approved test.
-4. The Publisher creates a new Drive ZIP file, checks uploaded size and SHA-256, checks the Manager's download route, and then attempts to publish the candidate manifest.
-5. Verify the completion indication and manifest revision readback. Confirm the prior package still exists.
-6. Use the test Manager to refresh, install, and check the new livery in DCS.
-
-If a write fails or the readback is uncertain, inspect the actual catalog before retrying. A failed operation can leave an unpublished ZIP. Preserve the preceding manifest and candidate for administrator inspection. The current revision comparison is not atomic cloud concurrency control. Large Drive confirmation-page downloads are not supported.
+If upload completion is uncertain, do not retry blindly; request operator inspection of the quarantine receipts. No production endpoint is authorized. See [UPLOAD_QUARANTINE.md](UPLOAD_QUARANTINE.md) for limits and qualification restrictions.
 
 ## 6. Fault isolation and recovery
 
