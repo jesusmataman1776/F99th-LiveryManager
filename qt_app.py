@@ -85,6 +85,7 @@ class Manager(QWidget):
         busy=self.worker is not None
         for w in self.controls: w.setEnabled(not busy)
         self.complete.setEnabled(not busy and self.gate is not None and bool(self.gate.flow) and not self.authorized)
+        self.login.setEnabled(not busy and not self.authorized)
         self.refresh.setEnabled(not busy and self.authorized)
         self.apply.setEnabled(not busy and self.authorized and self.catalog is not None and bool(self.profile))
         self.table.setEnabled(not busy and self.authorized)
@@ -113,7 +114,7 @@ class Manager(QWidget):
         self.status.setText("LOCKED — operation failed: "+str(exc))
         self.log.warning("Operation failed; authorization reset")
     def begin_login(self):
-        self.signout()
+        self.reset_auth()
         try:
             self.gate=Gate(os.environ.get("F99TH_AUTH_URL",""))
         except Exception as exc:
@@ -128,7 +129,7 @@ class Manager(QWidget):
     def logged_in(self,identity):
         self.authorized=True
         self.status.setText("Discord member verified — refresh catalog")
-    def signout(self):
+    def reset_auth(self):
         if self.gate: self.gate.clear()
         self.gate=None
         self.authorized=False
@@ -137,6 +138,22 @@ class Manager(QWidget):
         self.table.setRowCount(0)
         self.status.setText("LOCKED — Discord verification required")
         self.sync()
+    def signout(self):
+        if self.worker is not None: return
+        gate = self.gate
+        # Lock controls immediately; retain the token only in the logout worker.
+        self.gate=None
+        self.reset_auth()
+        if gate and gate.token:
+            def revoke():
+                try:
+                    gate.logout()
+                    return "Signed out; server session revoked"
+                except Exception:
+                    return "Signed out locally; server revocation not confirmed"
+            self.task(revoke,self.status.setText)
+        elif gate:
+            gate.clear()
     def selections(self):
         self.saved.update(k for k,v in self.rows.items() if v.isChecked())
         self.saved.difference_update(k for k,v in self.rows.items() if not v.isChecked())

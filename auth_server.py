@@ -1,5 +1,9 @@
 """Single-process development OAuth broker; deploy behind trusted HTTPS."""
 import hashlib
+import json
+from datetime import datetime, timezone
+import logging
+from logging.handlers import RotatingFileHandler
 import hmac
 import os
 import re
@@ -8,14 +12,19 @@ import time
 import threading
 from urllib.parse import urlencode, urlsplit
 import requests
-from flask import Flask, request, jsonify, redirect, abort
+from flask import Flask, request, jsonify, redirect, abort, g
 from auth_policy import GUILD_ID, POLICY, member_allowed
 
 API = "https://discord.com/api/v10"
 FLOW_TTL = 300
 SESSION_TTL = 3600
+RATE_WINDOW = 60
+GLOBAL_LIMIT = 600
+RATE_LIMITS = {"start": 10, "browser": 20, "oauth_callback": 20,
+               "finish": 30, "check": 60, "logout": 30}
+BEARER = re.compile(r"[A-Za-z0-9_-]{32,256}")
 
-def create_app():
+def create_app(clock=None):
     client = os.environ["DISCORD_CLIENT_ID"]
     secret = os.environ["DISCORD_CLIENT_SECRET"]
     base = os.environ["F99TH_AUTH_URL"].rstrip("/")
@@ -27,11 +36,54 @@ def create_app():
     app.config["MAX_CONTENT_LENGTH"] = 4096
     flows, states, sessions = {}, {}, {}
     lock = threading.RLock()
-    def now(): return time.monotonic()
+    now = clock or time.monotonic
+    app.logger.setLevel(logging.INFO)
+    rate_window = None
+    rate_counts = {}
+    global_count = 0
+
+    def audit(event, **fields):
+        # Never include request URLs, headers, tokens, proofs, OAuth codes or exceptions.
+        app.logger.info("AUTH_AUDIT %s", json.dumps({"event": event, "timestamp": datetime.now(timezone.utc).isoformat(), **fields},
+                                                   separators=(",", ":"), sort_keys=True))
+
+    def bearer_key():
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or not BEARER.fullmatch(auth[7:]):
+            abort(401)
+        return hashlib.sha256(auth[7:].encode()).hexdigest()
+
+    @app.before_request
+    def limit_requests():
+        nonlocal rate_window, global_count
+        endpoint = request.endpoint
+        if endpoint not in RATE_LIMITS:
+            return
+        # Do not trust X-Forwarded-For or other client-supplied addresses.
+        # Behind the reverse proxy, this is a conservative shared loopback budget.
+        key = (request.remote_addr or "unknown", endpoint)
+        with lock:
+            window = int(now() // RATE_WINDOW)
+            if window != rate_window:
+                rate_window = window
+                rate_counts.clear()
+                global_count = 0
+            if global_count >= GLOBAL_LIMIT or rate_counts.get(key, 0) >= RATE_LIMITS[endpoint]:
+                retry = max(1, int((window + 1) * RATE_WINDOW - now()) + 1)
+                response = jsonify(error="Rate limit exceeded")
+                response.status_code = 429
+                response.headers["Retry-After"] = str(retry)
+                return response
+            global_count += 1
+            rate_counts[key] = rate_counts.get(key, 0) + 1
+
     def purge():
         for mapping in (flows, states, sessions):
             for key, value in list(mapping.items()):
-                if value["expires"] <= now(): mapping.pop(key, None)
+                if value["expires"] <= now():
+                    mapping.pop(key, None)
+                    if mapping is sessions:
+                        audit("session_expired", discord_id=value["discord_id"])
     def body():
         value = request.get_json(silent=True)
         if not isinstance(value, dict): abort(400)
@@ -54,6 +106,12 @@ def create_app():
         response.headers["Cache-Control"]="no-store"
         response.headers["Referrer-Policy"]="no-referrer"
         response.headers["X-Content-Type-Options"]="nosniff"
+        endpoint = request.endpoint
+        if endpoint in RATE_LIMITS:
+            fields = {"endpoint": endpoint, "status": response.status_code}
+            if getattr(g, "discord_id", None):
+                fields["discord_id"] = g.discord_id
+            audit("request", **fields)
         return response
     @app.post("/auth/start")
     def start():
@@ -90,6 +148,7 @@ def create_app():
         try:
             code=request.args.get("code")
             if not code or request.args.get("error"): raise PermissionError()
+            exchange_started = now()
             r=requests.post("https://discord.com/api/oauth2/token", data={
                 "client_id":client,"client_secret":secret,"grant_type":"authorization_code",
                 "code":code,"redirect_uri":callback},timeout=10,allow_redirects=False)
@@ -98,17 +157,18 @@ def create_app():
             tokens=r.json()
             if not {"identify","guilds.members.read"}.issubset(set(tokens.get("scope","").split())): raise PermissionError()
             access=tokens["access_token"]
+            if not isinstance(access,str) or not access: raise PermissionError()
+            lifetime=tokens["expires_in"]
+            if type(lifetime) is not int or lifetime<=0: raise PermissionError()
+            expiry=exchange_started+min(SESSION_TTL,lifetime)
             ident=verify(access)
-            lifetime=min(SESSION_TTL,int(tokens["expires_in"]))
-            if lifetime<=0: raise PermissionError()
             with lock:
-                if flows.get(entry["flow"]) is not f or f["expires"]<=now(): raise PermissionError()
-                f.update(status="ready",access=access,discord_id=ident,session_expiry=now()+lifetime)
-            app.logger.info("Discord membership and role verified: %s",ident)
+                if flows.get(entry["flow"]) is not f or f["expires"]<=now() or expiry<=now(): raise PermissionError()
+                f.update(status="ready",access=access,discord_id=ident,session_expiry=expiry)
+            g.discord_id = ident
             return "Discord access verified. Return to Livery Manager and select Complete sign-in."
         except Exception:
             with lock: flows.pop(entry["flow"],None)
-            app.logger.warning("Discord authorization denied or unavailable")
             return "Authorization failed. Return to the application and start a new login.",403
     @app.post("/auth/finish")
     def finish():
@@ -124,17 +184,17 @@ def create_app():
             token=secrets.token_urlsafe(48)
             sessions[hashlib.sha256(token.encode()).hexdigest()]={"access":f["access"],"discord_id":f["discord_id"],"expires":f["session_expiry"]}
             flows.pop(flow)
+            g.discord_id = f["discord_id"]
         return jsonify(session_token=token)
     @app.post("/auth/check")
     def check():
         permission=body().get("permission")
-        auth=request.headers.get("Authorization","")
-        if not auth.startswith("Bearer ") or len(auth)>300: abort(401)
-        key=hashlib.sha256(auth[7:].encode()).hexdigest()
+        key=bearer_key()
         with lock:
             purge()
             s=sessions.get(key)
         if not s: abort(401)
+        g.discord_id = s["discord_id"]
         try:
             ident=verify(s["access"],s["discord_id"])
             with lock:
@@ -143,11 +203,33 @@ def create_app():
             if permission!="member": return jsonify(authorized=False,policy=POLICY),403
             return jsonify(authorized=True,discord_id=ident,policy=POLICY)
         except Exception:
-            with lock: sessions.pop(key,None)
-            app.logger.warning("Session authorization denied or unavailable")
+            with lock:
+                if sessions.pop(key,None) is not None:
+                    audit("session_revoked", discord_id=s["discord_id"], reason="verification_failed")
             return jsonify(authorized=False,policy=POLICY),403
+
+    @app.post("/auth/logout")
+    def logout():
+        key = bearer_key()
+        with lock:
+            purge()
+            s = sessions.pop(key, None)
+            if s:
+                g.discord_id = s["discord_id"]
+                audit("session_revoked", discord_id=s["discord_id"], reason="logout")
+        # Idempotent; do not disclose whether an unknown token ever existed.
+        return jsonify(revoked=True)
+
     return app
 
 if __name__=="__main__":
     from waitress import serve
-    serve(create_app(),host="127.0.0.1",port=8766,threads=4)
+    app = create_app()
+    # Optional persistent audit sink. Provision a restricted, non-public directory first.
+    audit_path = os.environ.get("F99TH_AUTH_AUDIT_FILE")
+    if audit_path:
+        handler = RotatingFileHandler(audit_path, maxBytes=5*1024*1024, backupCount=5, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)sZ %(levelname)s %(message)s"))
+        handler.formatter.converter = time.gmtime
+        app.logger.addHandler(handler)
+    serve(app,host="127.0.0.1",port=8766,threads=4)

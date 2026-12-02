@@ -105,3 +105,29 @@ class GateTests(unittest.TestCase):
         self.gate.token=SESSION
         self.gate.clear()
         self.assert_cleared()
+
+
+class LogoutTests(unittest.TestCase):
+    def test_logout_revokes_and_clears(self):
+        gate=Gate(BASE)
+        gate.token=SESSION
+        with patch.object(gate,"request",return_value={"revoked":True}) as request:
+            self.assertTrue(gate.logout())
+            request.assert_called_once_with("/auth/logout",{})
+        self.assertIsNone(gate.token)
+
+    def test_logout_failure_still_clears(self):
+        gate=Gate(BASE)
+        gate.token=SESSION
+        with patch.object(gate,"request",side_effect=AuthorizationError("offline")):
+            with self.assertRaises(AuthorizationError):
+                gate.logout()
+        self.assertIsNone(gate.token)
+
+    def test_logout_requires_confirmation(self):
+        gate=Gate(BASE)
+        gate.token=SESSION
+        with patch.object(gate,"request",return_value={"revoked":False}):
+            with self.assertRaises(AuthorizationError):
+                gate.logout()
+        self.assertIsNone(gate.token)

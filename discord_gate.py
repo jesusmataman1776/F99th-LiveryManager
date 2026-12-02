@@ -96,6 +96,16 @@ class Gate:
             self.clear()
             raise
 
+    def logout(self):
+        try:
+            if self.token:
+                result = self.request("/auth/logout", {})
+                if result.get("revoked") is not True:
+                    raise AuthorizationError("Server revocation not confirmed")
+            return True
+        finally:
+            self.clear()
+
     def check(self, permission="member"):
         try:
             if not self.token:

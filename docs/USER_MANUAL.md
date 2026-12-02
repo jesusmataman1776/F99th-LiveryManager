@@ -76,7 +76,7 @@ The Manager rechecks authorization, retrieves the catalog, and installs only eli
 
 ### 3.4 Sign out and close
 
-Select **Sign out** when finished. The client clears its local authorization and catalog. Server-side logout revocation is not yet implemented. The Qt build does not perform hourly automatic updates. Use manual refresh and installation.
+Select **Sign out** when finished. The client clears its local authorization and catalog. The development client attempts server-side session revocation. If the server cannot confirm revocation, the client remains locked and the session expires automatically. Closing without sign-out does not explicitly revoke the server session. The Qt build does not perform hourly automatic updates. Use manual refresh and installation.
 
 ## 4. Legacy Manager v0.3.0-dev
 
