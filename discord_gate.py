@@ -52,7 +52,7 @@ class Gate:
     def check(self,permission="member"):
         if not self.token: raise AuthorizationError("Discord sign-in required")
         r=self.request("/auth/check",{"permission":permission})
-        if r.get("authorized") is not True or not isinstance(r.get("discord_id"),str) or not r["discord_id"].isdigit():
+        if r.get("policy") != "f99th-skin-maker-or-mission-builder-v1" or r.get("authorized") is not True or not isinstance(r.get("discord_id"),str) or not r["discord_id"].isdigit():
             self.token=None
             raise AuthorizationError("F99th authorization denied")
         return r
