@@ -4,11 +4,11 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 import qt_app
 from discord_gate import Gate, LoginPending, AuthorizationError
 
@@ -88,3 +88,84 @@ class QtSmokeTests(unittest.TestCase):
         self.assertIsNone(w.gate)
         self.assertIsNone(gate.flow)
         self.assertFalse(w.complete.isEnabled())
+
+    def catalog(self, version="1.0.0"):
+        def aircraft(key, enabled):
+            return {"aircraft_id": key, "name": key, "visible": True,
+                    "enabled": enabled, "targets_verified": enabled,
+                    "install_targets": ["FA-18C_hornet"],
+                    "packages": [{"package_id": "demo", "file_id": "fixture",
+                                  "version": version, "sha256": "a"*64,
+                                  "size_bytes": 100, "install_target": "FA-18C_hornet"}] if enabled else []}
+        return {"revision": 1, "aircraft": [aircraft("hornet", True), aircraft("unreleased", False)]}
+
+    def ready(self):
+        w = self.window
+        profile = Path(self.temp.name) / "DCS"
+        (profile / "Config").mkdir(parents=True)
+        w.profile = str(profile)
+        w.gate = Mock()
+        w.authorized = True
+        w.render(self.catalog())
+        return w
+
+    def test_install_requires_actionable_selection(self):
+        w = self.ready()
+        self.assertFalse(w.apply.isEnabled())
+        w.rows["unreleased"].setChecked(True)
+        self.assertFalse(w.apply.isEnabled())
+        w.rows["hornet"].setChecked(True)
+        self.assertTrue(w.apply.isEnabled())
+        w.rows["hornet"].setChecked(False)
+        self.assertFalse(w.apply.isEnabled())
+
+    def test_refresh_retains_selection(self):
+        w = self.ready()
+        w.rows["hornet"].setChecked(True)
+        with patch.object(qt_app, "remote_catalog", return_value=self.catalog()), patch.object(
+            w, "task", side_effect=lambda fn,done: done(fn())
+        ):
+            w.refresh_catalog()
+        self.assertTrue(w.rows["hornet"].isChecked())
+        self.assertTrue(w.apply.isEnabled())
+        w.gate.check.assert_called_once()
+
+    def test_changed_plan_is_not_installed(self):
+        w = self.ready()
+        w.rows["hornet"].setChecked(True)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes), patch.object(
+            qt_app, "check_dcs"
+        ), patch.object(qt_app, "remote_catalog", return_value=self.catalog("1.1.0")), patch.object(
+            qt_app, "install"
+        ) as install, patch.object(w, "task", side_effect=lambda fn,done: fn()):
+            with self.assertRaisesRegex(RuntimeError, "plan changed"):
+                w.apply_updates()
+        install.assert_not_called()
+
+    def test_confirmed_plan_rechecks_authorization(self):
+        w = self.ready()
+        w.rows["hornet"].setChecked(True)
+        w.rows["unreleased"].setChecked(True)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes), patch.object(
+            qt_app, "check_dcs"
+        ) as guard, patch.object(qt_app, "remote_catalog", return_value=self.catalog()), patch.object(
+            qt_app, "install", return_value="Installed fixture"
+        ) as install, patch.object(w, "task", side_effect=lambda fn,done: done(fn())):
+            w.apply_updates()
+        guard.assert_called_once()
+        install.assert_called_once()
+        self.assertEqual(install.call_args.args[0]["aircraft_id"], "hornet")
+        self.assertEqual(w.gate.check.call_count, 2)
+
+    def test_cancel_does_not_start_installation(self):
+        w = self.ready()
+        w.rows["hornet"].setChecked(True)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No), patch.object(w, "task") as task:
+            w.apply_updates()
+        task.assert_not_called()
+
+    def test_locked_refresh_does_not_start_network_operation(self):
+        w = self.window
+        with patch.object(w, "task") as task:
+            w.refresh_catalog()
+        task.assert_not_called()

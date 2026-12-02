@@ -12,6 +12,17 @@ from installer import install, check_dcs
 from updater import plan, logger
 from discord_gate import Gate, LoginPending
 
+ACTIONABLE = frozenset(("New", "Update", "Repair"))
+
+def eligible_jobs(catalog, profile, selected):
+    return [job for job in plan(catalog, profile, selected) if job[2] in ACTIONABLE]
+
+def job_signature(jobs):
+    return sorted((a["aircraft_id"], p["package_id"], p["version"],
+                   p["sha256"].lower(), p["file_id"], p["size_bytes"],
+                   p["install_target"], status, old or "")
+                  for a,p,status,old in jobs)
+
 class Worker(QThread):
     result=Signal(object)
     failed=Signal(object)
@@ -32,6 +43,7 @@ class Manager(QWidget):
         self.profile=None
         self.saved=set()
         self.rows={}
+        self.eligible=set()
         self.worker=None
         self.state=STATE.with_name("preferences-qt-dev.json")
         self.log=logger(STATE.parent/"qt-development.log")
@@ -87,7 +99,8 @@ class Manager(QWidget):
         self.complete.setEnabled(not busy and self.gate is not None and bool(self.gate.flow) and not self.authorized)
         self.login.setEnabled(not busy and not self.authorized)
         self.refresh.setEnabled(not busy and self.authorized)
-        self.apply.setEnabled(not busy and self.authorized and self.catalog is not None and bool(self.profile))
+        selected = any(key in self.eligible and box.isChecked() for key,box in self.rows.items())
+        self.apply.setEnabled(not busy and self.authorized and self.catalog is not None and bool(self.profile) and selected)
         self.table.setEnabled(not busy and self.authorized)
     def task(self,fn,done):
         if self.worker is not None: return
@@ -110,6 +123,7 @@ class Manager(QWidget):
         self.catalog=None
         self.table.setRowCount(0)
         self.rows={}
+        self.eligible=set()
         if self.gate: self.gate.clear()
         self.status.setText("LOCKED — operation failed: "+str(exc))
         self.log.warning("Operation failed; authorization reset")
@@ -135,6 +149,7 @@ class Manager(QWidget):
         self.authorized=False
         self.catalog=None
         self.rows={}
+        self.eligible=set()
         self.table.setRowCount(0)
         self.status.setText("LOCKED — Discord verification required")
         self.sync()
@@ -159,6 +174,7 @@ class Manager(QWidget):
         self.saved.difference_update(k for k,v in self.rows.items() if not v.isChecked())
         return set(self.saved)
     def refresh_catalog(self):
+        if not self.authorized or not self.gate or self.worker is not None: return
         self.selections()
         def work():
             self.gate.check()
@@ -167,6 +183,7 @@ class Manager(QWidget):
     def render(self,data):
         self.catalog=data
         self.rows={}
+        self.eligible=set()
         aircraft=[a for a in data["aircraft"] if a["visible"]]
         self.table.setRowCount(len(aircraft))
         for i,a in enumerate(aircraft):
@@ -174,6 +191,7 @@ class Manager(QWidget):
             check=QCheckBox()
             check.setChecked(key in self.saved)
             self.rows[key]=check
+            check.stateChanged.connect(self.sync)
             self.table.setCellWidget(i,0,check)
             self.table.setItem(i,1,QTableWidgetItem(a["name"]))
             versions="—"
@@ -183,12 +201,15 @@ class Manager(QWidget):
                 if self.profile:
                     try:
                         entries=plan(data,self.profile,{key})
+                        if any(job[2] in ACTIONABLE for job in entries):
+                            self.eligible.add(key)
                         versions="; ".join(f"{old or '—'} → {p['version']}" for _,p,_,old in entries)
                         status="; ".join(s for _,_,s,_ in entries)
                     except Exception: status="Configuration error"
             self.table.setItem(i,2,QTableWidgetItem(versions))
             self.table.setItem(i,3,QTableWidgetItem(status))
         self.status.setText(f"AUTHORIZED  |  Manifest revision {data['revision']}")
+        self.sync()
     def choose_profile(self):
         p=QFileDialog.getExistingDirectory(self,"Select DCS Saved Games profile",str(Path.home()/"Saved Games"))
         if not p: return
@@ -208,18 +229,35 @@ class Manager(QWidget):
         self.state.write_text(json.dumps({"profile":self.profile,"selected":sorted(self.selections())},indent=2))
         self.status.setText("Preferences saved")
     def apply_updates(self):
-        if not self.authorized or not self.catalog or not self.profile: return
-        selected=self.selections()
+        if not self.authorized or not self.gate or not self.catalog or not self.profile or self.worker is not None: return
+        self.selections()
+        selected={key for key,box in self.rows.items() if box.isChecked() and key in self.eligible}
         profile=self.profile
-        if QMessageBox.question(self,"Confirm installation","Install selected released packages into "+profile+"?")!=QMessageBox.Yes: return
+        if not selected: return
+        if not (Path(profile)/"Config").is_dir():
+            self.status.setText("Invalid DCS profile; select a valid profile.")
+            return
+        try:
+            confirmed=eligible_jobs(self.catalog,profile,selected)
+            signature=job_signature(confirmed)
+        except (ValueError, OSError, KeyError, TypeError):
+            self.status.setText("Installation plan invalid; refresh catalog and check profile.")
+            return
+        if not confirmed:
+            self.render(self.catalog)
+            return
+        summary="\n".join(f"{a['name']} / {p['package_id']} {p['version']} ({status})" for a,p,status,_ in confirmed)
+        if QMessageBox.question(self,"Confirm installation",
+            f"Install {len(confirmed)} package(s) into {profile}?\n\n"+summary)!=QMessageBox.Yes: return
         def work():
             self.gate.check()
             check_dcs()
             data=remote_catalog()
-            jobs=plan(data,profile,selected)
+            jobs=eligible_jobs(data,profile,selected)
+            if job_signature(jobs)!=signature:
+                raise RuntimeError("Installation plan changed; sign in, refresh catalog and confirm again.")
             results=[]
             for a,p,status,_ in jobs:
-                if status not in ("New","Update","Repair"): continue
                 self.gate.check()
                 results.append(install(a,p,profile))
             return data,results

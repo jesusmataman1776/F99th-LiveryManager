@@ -11,13 +11,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m compileall -q app.py installer.py updater.py tests
-      - run: python -m pip install -r requirements-auth.txt -r requirements-qt.txt
+      - run: python -m compileall -q qt_app.py discord_gate.py app.py installer.py updater.py tests
+      - run: python -m pip install -r requirements-auth.txt -r requirements-qt.txt -r requirements-publisher.txt
       - run: python -m unittest discover -s tests -v
-      - run: python -m pip install -r requirements.txt
-      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name F99th-LiveryManager app.py
+      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name F99th-LiveryManager-v0.4.0-dev qt_app.py
       - uses: actions/upload-artifact@v4
         with:
           name: F99th-LiveryManager-development
-          path: dist/F99th-LiveryManager.exe
+          path: dist/F99th-LiveryManager-v0.4.0-dev.exe
           if-no-files-found: error
