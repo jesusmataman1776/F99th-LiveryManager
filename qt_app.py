@@ -10,17 +10,17 @@ from PySide6.QtWidgets import (QApplication,QWidget,QVBoxLayout,QHBoxLayout,QLab
 from app import remote_catalog, STATE
 from installer import install, check_dcs
 from updater import plan, logger
-from discord_gate import Gate
+from discord_gate import Gate, LoginPending
 
 class Worker(QThread):
     result=Signal(object)
-    failed=Signal(str)
+    failed=Signal(object)
     def __init__(self,fn):
         super().__init__()
         self.fn=fn
     def run(self):
         try: self.result.emit(self.fn())
-        except Exception as exc: self.failed.emit(str(exc))
+        except Exception as exc: self.failed.emit(exc)
 
 class Manager(QWidget):
     def __init__(self):
@@ -84,7 +84,7 @@ class Manager(QWidget):
     def sync(self):
         busy=self.worker is not None
         for w in self.controls: w.setEnabled(not busy)
-        self.complete.setEnabled(not busy and self.gate is not None and not self.authorized)
+        self.complete.setEnabled(not busy and self.gate is not None and bool(self.gate.flow) and not self.authorized)
         self.refresh.setEnabled(not busy and self.authorized)
         self.apply.setEnabled(not busy and self.authorized and self.catalog is not None and bool(self.profile))
         self.table.setEnabled(not busy and self.authorized)
@@ -101,13 +101,16 @@ class Manager(QWidget):
         self.worker=None
         if w: w.deleteLater()
         self.sync()
-    def failure(self,msg):
+    def failure(self,exc):
+        if isinstance(exc, LoginPending):
+            self.status.setText(str(exc))
+            return
         self.authorized=False
         self.catalog=None
         self.table.setRowCount(0)
         self.rows={}
-        if self.gate: self.gate.token=None
-        self.status.setText("LOCKED — operation failed: "+msg)
+        if self.gate: self.gate.clear()
+        self.status.setText("LOCKED — operation failed: "+str(exc))
         self.log.warning("Operation failed; authorization reset")
     def begin_login(self):
         self.signout()
@@ -126,6 +129,7 @@ class Manager(QWidget):
         self.authorized=True
         self.status.setText("Discord member verified — refresh catalog")
     def signout(self):
+        if self.gate: self.gate.clear()
         self.gate=None
         self.authorized=False
         self.catalog=None

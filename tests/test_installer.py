@@ -4,10 +4,15 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from installer import install, extract
+from installer import install, extract, check_dcs
+from unittest.mock import patch
+from subprocess import CompletedProcess
 
 class InstallerTests(unittest.TestCase):
     def setUp(self):
+        self.guard=patch("installer.check_dcs")
+        self.guard.start()
+        self.addCleanup(self.guard.stop)
         self.tmp=tempfile.TemporaryDirectory()
         self.root=Path(self.tmp.name)
         self.profile=self.root/"DCS"
@@ -55,3 +60,19 @@ class InstallerTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+class DCSGuardTests(unittest.TestCase):
+    @patch("installer.os.name", "nt")
+    @patch("installer.subprocess.run")
+    def test_running_dcs_is_blocked(self, run):
+        for name in ("DCS.exe", "DCS_server.exe"):
+            with self.subTest(name=name):
+                run.return_value=CompletedProcess([],0,stdout=f'"{name}","42"',stderr="")
+                with self.assertRaisesRegex(RuntimeError,"Close DCS"):
+                    check_dcs()
+
+    @patch("installer.os.name", "nt")
+    @patch("installer.subprocess.run")
+    def test_no_dcs_allows_install(self, run):
+        run.return_value=CompletedProcess([],0,stdout='"notepad.exe","42"',stderr="")
+        check_dcs()
