@@ -3,7 +3,11 @@ import json
 import re
 import secrets
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise AuthorizationError("Unexpected authorization redirect")
 
 class AuthorizationError(RuntimeError):
     pass
@@ -20,7 +24,7 @@ class Gate:
         if self.token: headers["Authorization"]="Bearer "+self.token
         data=None if payload is None else json.dumps(payload).encode()
         if data is not None: headers["Content-Type"]="application/json"
-        with urlopen(Request(self.base+path,data=data,headers=headers),timeout=15) as r:
+        with build_opener(NoRedirect()).open(Request(self.base+path,data=data,headers=headers),timeout=15) as r:
             if urlsplit(r.geturl()).netloc!=urlsplit(self.base).netloc:
                 raise AuthorizationError("Unexpected authorization host")
             raw=r.read(65537)
