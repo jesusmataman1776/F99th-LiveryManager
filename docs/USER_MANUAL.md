@@ -66,7 +66,7 @@ If verification fails, the Manager locks the catalog and blocks installation. Do
 ### 3.3 Install or update
 
 1. Close DCS and confirm the correct profile and aircraft selections.
-2. Select **Install / update selected**.
+2. Select **Install / update selected** for checked aircraft, or **Install / update all** for every eligible package.
 3. Review the confirmation dialog. Confirm the displayed destination.
 4. Permit the Manager to complete the installation sequence. Do not interrupt the operation.
 5. Confirm **Installation sequence complete** or **No eligible updates**. Refresh the catalog and check the applicable version and status.
@@ -76,7 +76,7 @@ The Manager rechecks authorization, retrieves the catalog, and installs only eli
 
 ### 3.4 Sign out and close
 
-Select **Sign out** when finished. The client clears its local authorization and catalog. The development client attempts server-side session revocation. If the server cannot confirm revocation, the client remains locked and the session expires automatically. Closing without sign-out does not explicitly revoke the server session. The Qt build does not perform hourly automatic updates. Use manual refresh and installation.
+Select **Sign out** when finished. The client clears its local authorization and catalog. The development client attempts server-side session revocation. If the server cannot confirm revocation, the client remains locked and the session expires automatically. Closing without sign-out does not explicitly revoke the server session. While signed in, the Manager checks for new signed catalogs in the background. Use **Refresh catalog** for an immediate check. Installation requires confirmation. Open **Livery gallery** to browse previews and select **Install this livery** for one package.
 
 ## 4. Legacy Manager v0.3.0-dev
 
@@ -89,17 +89,18 @@ This section is retained for controlled testing of the earlier build only. It is
 
 The legacy client checks at launch and every 60 minutes while open. **Automatic updates (opt-in)** is off by default. Enable it only for approved testing after verification of the test catalog and profile. A profile change disables automatic installation. If DCS is running, installation is deferred until a later check or manual refresh. Closing the application stops scheduled checks. **Open local manifest** is a preview function and cannot install packages. Windows startup integration and unattended-update qualification remain pending.
 
-## 5. Publisher ? v0.4.0 development quarantine
+## 5. Publisher v0.4.0 development quarantine
 
-The new development Publisher cannot publish directly to Drive. The existing Drive connection reads the catalog only. Legacy executables and existing cloud access permissions remain unchanged.
+An administrator provides the trusted HTTPS development origin and separately provisions the catalog public key. See [Catalog trust](CATALOG_TRUST.md) for the trust and renewal procedure.
 
-1. Connect to the read-only catalog, select the verified aircraft target, and prepare the ZIP.
-2. Configure the trusted HTTPS development authentication origin, then select Discord sign-in and complete the browser flow.
-3. Select Complete sign-in. The server separately checks its uploader allowlist on every submission.
-4. Select Submit to quarantine. Review the confirmation and retain the receipt ID.
-5. A successful submission is quarantined pending scan, not published. Do not install or distribute it.
+1. Select **Discord sign-in**, authorize in the browser, and select **Complete sign-in**.
+2. Select **Load signed catalog**, choose a verified aircraft target, and enter the stable package ID, version, livery display name, and description.
+3. Choose a single livery folder containing `description.lua` and an existing output folder outside the livery folder.
+4. Choose the primary DCS screenshot and up to four additional PNG or JPEG screenshots.
+5. Select **Prepare individual livery**, review the package details, and select **Submit to quarantine**. The server checks current guild membership, qualifying roles, and the uploader allowlist.
+6. Retain the quarantine receipt ID. An operator scans the package and reviews the approval evidence before the signed catalog can advertise it.
 
-If upload completion is uncertain, do not retry blindly; request operator inspection of the quarantine receipts. No production endpoint is authorized. See [UPLOAD_QUARANTINE.md](UPLOAD_QUARANTINE.md) for limits and qualification restrictions.
+If submission completion is uncertain, ask the operator to check the receipts before retrying. See [Upload quarantine](UPLOAD_QUARANTINE.md) for limits.
 
 ## 6. Fault isolation and recovery
 
@@ -129,9 +130,9 @@ Do not delete transaction data or edit installation records to force an update. 
 
 ## 7. Qualification status and future changes
 
-The repository test report records operator-confirmed legacy Hornet installation, version update, backup presence and a Publisher-to-Manager distribution test through Hornet 1.0.2. It does not establish complete rollback, unattended timing, all-aircraft compatibility, or production security qualification. Qt v0.4.0 operation has been reviewed against source, not independently exercised for this manual.
+The historical test report records operator-confirmed legacy Hornet installation, a version update, backup presence, and a legacy Publisher-to-Manager distribution test through Hornet 1.0.2. See the [development qualification gate](QUALIFICATION.md) for the v0.4.0 test scope.
 
-Planned or pending functions are not normal operating procedures: secure server-mediated downloads and uploads, Discord-gated Publisher authorization, quarantine and malware scanning, moderated publication, signed manifests, visual livery gallery, automatic Qt updates, and production release qualification. Add procedures only when the corresponding function is implemented and its qualification status is recorded.
+Production release qualification and unattended Qt installation remain pending.
 
 ## 8. References
 

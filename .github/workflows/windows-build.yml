@@ -6,6 +6,7 @@ permissions:
 jobs:
   test-build:
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -15,8 +16,27 @@ jobs:
       - run: python -m pip install -r requirements-auth.txt -r requirements-qt.txt -r requirements-publisher.txt
       - run: python -m unittest discover -s tests -v
       - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name F99th-LiveryManager-v0.4.0-dev qt_app.py
+      - name: Verify packaged launch and record SHA-256
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'f99th-smoke'
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          Remove-Item Env:F99TH_AUTH_URL -ErrorAction SilentlyContinue
+          $exe = 'dist/F99th-LiveryManager-v0.4.0-dev.exe'
+          $process = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -PassThru
+          if (-not $process.WaitForExit(60000)) {
+            taskkill /PID $process.Id /T /F
+            throw 'Packaged launch timed out'
+          }
+          if ($process.ExitCode -ne 0) {
+            throw "Packaged launch failed with exit code $($process.ExitCode)"
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+          "$hash  F99th-LiveryManager-v0.4.0-dev.exe" | Set-Content -Encoding ascii "dist/F99th-LiveryManager-v0.4.0-dev.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: F99th-LiveryManager-development
-          path: dist/F99th-LiveryManager-v0.4.0-dev.exe
+          path: |
+            dist/F99th-LiveryManager-v0.4.0-dev.exe
+            dist/F99th-LiveryManager-v0.4.0-dev.sha256
           if-no-files-found: error

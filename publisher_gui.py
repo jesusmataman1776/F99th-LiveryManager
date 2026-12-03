@@ -2,12 +2,14 @@
 import json
 import os
 import queue
+import sys
 import threading
 import webbrowser
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from publisher import prepare
+from proposal import validate_proposal
 from secure_client import remote_catalog
 from discord_gate import Gate
 from publisher_upload import submit
@@ -17,9 +19,10 @@ class PublisherApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("F99th Livery Publisher | v0.4.0-dev")
-        self.geometry("850x700")
-        self.minsize(700,550)
-        self.previews=()
+        self.geometry("850x760")
+        self.minsize(700,690)
+        self.primary = None
+        self.additional = ()
         self.data=None
         self.release=None
         self.gate=None
@@ -47,7 +50,8 @@ class PublisherApp(tk.Tk):
         self.source=tk.StringVar()
         self.output=tk.StringVar()
         self.notes=tk.StringVar()
-        for row,label,var in [(1,"Aircraft",self.aircraft),(2,"DCS target",self.target),(3,"Package ID",self.package),(4,"New version",self.ver),(5,"Source folder",self.source),(6,"Output folder",self.output),(7,"Release notes",self.notes)]:
+        self.display_name = tk.StringVar()
+        for row,label,var in [(1,"Aircraft",self.aircraft),(2,"DCS target",self.target),(3,"Package ID",self.package),(4,"New version",self.ver),(5,"Source folder",self.source),(6,"Output folder",self.output),(7,"Description",self.notes),(8,"Livery display name",self.display_name)]:
             ttk.Label(body,text=label).grid(row=row,column=0,sticky="w",pady=5)
             if row in (1,2):
                 w=ttk.Combobox(body,textvariable=var,state="readonly")
@@ -60,16 +64,23 @@ class PublisherApp(tk.Tk):
             self.controls.append(w)
         button(5,"Browse",lambda:self.browse(self.source))
         button(6,"Browse",lambda:self.browse(self.output))
-        self.preview_status=tk.StringVar(value="Select primary screenshot first, then up to four more.")
-        ttk.Label(body,textvariable=self.preview_status,wraplength=540).grid(row=8,column=0,columnspan=2,sticky="w")
-        button(8,"Select screenshots",self.choose_previews)
+        self.preview_status = tk.StringVar(value="No primary screenshot selected")
+        ttk.Label(body,textvariable=self.preview_status,wraplength=540).grid(row=9,column=0,columnspan=2,sticky="w")
+        button(9,"Choose primary",self.choose_primary)
+        self.additional_status = tk.StringVar(value="0 additional screenshots")
+        ttk.Label(body,textvariable=self.additional_status).grid(row=10,column=0,sticky="w")
+        button(10,"Clear additional",self.clear_additional,1)
+        button(10,"Choose up to four additional",self.choose_additional)
         self.prepare_btn=button(12,"Prepare individual livery",self.prepare_release,1)
-        self.login_btn=button(9,"Discord sign-in",self.begin_discord,0)
-        self.finish_btn=button(9,"Complete sign-in",self.finish_discord,2)
-        self.publish_btn=button(9,"Submit to quarantine",self.submit_release,1)
-        self.logout_btn=button(11,"Discord sign-out",self.logout_discord,2)
+        self.login_btn=button(11,"Discord sign-in",self.begin_discord,0)
+        self.finish_btn=button(11,"Complete sign-in",self.finish_discord,2)
+        self.publish_btn=button(13,"Submit to quarantine",self.submit_release,1)
+        self.logout_btn=button(13,"Discord sign-out",self.logout_discord,2)
         self.status=tk.StringVar(value="Sign in with Discord and load the signed catalog.")
-        ttk.Label(body,textvariable=self.status,wraplength=760).grid(row=10,column=0,columnspan=3,sticky="w",pady=15)
+        ttk.Label(body,textvariable=self.status,wraplength=760).grid(row=14,column=0,columnspan=3,sticky="w",pady=15)
+        for field in (self.aircraft, self.target, self.package, self.ver, self.source,
+                      self.output, self.notes, self.display_name):
+            field.trace_add("write", self.invalidate_release)
         self.sync_auth()
         self.protocol("WM_DELETE_WINDOW",self.close)
         self.after(100,self.poll)
@@ -99,16 +110,38 @@ class PublisherApp(tk.Tk):
             self.sync_auth()
         except queue.Empty: pass
         self.after(100,self.poll)
-    def choose_previews(self):
-        paths=filedialog.askopenfilenames(title="Select primary then additional screenshots",filetypes=[("PNG or JPEG","*.png *.jpg *.jpeg")])
-        if not paths: return
-        if len(paths)>5:
-            messagebox.showerror("Too many screenshots","Select one to five images.")
-            return
-        self.previews=tuple(paths)
-        self.release=None
-        self.preview_status.set(f"{len(paths)} selected | Primary: {Path(paths[0]).name}")
+    def invalidate_release(self, *_):
+        if self.release is not None:
+            self.release = None
+            self.status.set("Release details changed. Prepare the package again before submitting.")
         self.sync_auth()
+
+    def choose_primary(self):
+        path = filedialog.askopenfilename(title="Primary DCS screenshot",filetypes=[("PNG or JPEG","*.png *.jpg *.jpeg")])
+        if path:
+            self.set_screenshots(path, self.additional)
+
+    def choose_additional(self):
+        paths = filedialog.askopenfilenames(title="Additional DCS screenshots",filetypes=[("PNG or JPEG","*.png *.jpg *.jpeg")])
+        if paths:
+            self.set_screenshots(self.primary, tuple(paths))
+
+    def clear_additional(self):
+        self.set_screenshots(self.primary, ())
+
+    def set_screenshots(self, primary, additional):
+        if len(additional) > 4:
+            messagebox.showerror("Too many screenshots", "Select up to four additional images.")
+            return
+        paths = [Path(path).resolve() for path in (primary, *additional) if path]
+        if len(set(paths)) != len(paths):
+            messagebox.showerror("Duplicate screenshots", "Choose a different image for each slot.")
+            return
+        self.primary, self.additional = primary, additional
+        self.preview_status.set(Path(primary).name if primary else "No primary screenshot selected")
+        self.additional_status.set(f"{len(additional)} additional screenshots")
+        self.invalidate_release()
+
     def load_catalog(self):
         if not self.gate or not self.gate.token: return
         self.release=None
@@ -132,26 +165,42 @@ class PublisherApp(tk.Tk):
         self.status.set("Choose a newer package version." if targets else "Target is not verified; publication blocked.")
     def prepare_release(self):
         if not self.data or not self.gate or not self.gate.token: return
-        if not self.previews:
-            messagebox.showerror("Screenshot required","Select at least one screenshot.")
+        if not self.primary:
+            messagebox.showerror("Screenshot required","Select a primary DCS screenshot.")
             return
         if not all(v.get().strip() for v in (self.aircraft,self.target,self.package,self.ver,self.source,self.output)):
             messagebox.showerror("Missing fields","Complete aircraft, target, package, version and directory fields.")
             return
-        args=(self.data,self.aircraft.get().split(" | ")[0],self.target.get(),self.package.get(),self.ver.get(),self.source.get(),self.output.get(),self.notes.get())
+        proposal = {
+            "aircraft_id": self.aircraft.get().split(" | ")[0],
+            "package_id": self.package.get().strip(),
+            "version": self.ver.get().strip(),
+            "install_target": self.target.get(),
+            "name": self.display_name.get().strip(),
+            "description": self.notes.get().strip(),
+        }
+        source, output = self.source.get(), self.output.get()
         self.release=None
         self.status.set("Preparing and checking archive...")
-        previews=self.previews
-        self.run_task(lambda:prepare(*args,preview_paths=previews),self.prepared)
-    def prepared(self,path):
-        self.release=path
-        self.status.set("Prepared: "+str(path)+" | review release-draft.json before submission.")
+        previews = (self.primary, *self.additional)
+        def work():
+            validate_proposal(proposal)
+            path = prepare(self.data, proposal["aircraft_id"], proposal["install_target"],
+                           proposal["package_id"], proposal["version"], source, output,
+                           proposal["description"], preview_paths=previews)
+            draft = json.loads((path / "release-draft.json").read_text(encoding="utf-8"))
+            return path, proposal, draft["package"]
+        self.run_task(work,self.prepared)
+    def prepared(self,result):
+        self.release = result
+        path, proposal, _ = result
+        self.status.set(f"Prepared {proposal['name']} {proposal['version']} at {path}")
         self.log.info("Prepared %s",path)
     def sync_auth(self):
         token = bool(self.gate and self.gate.token)
         flow = bool(self.gate and self.gate.flow)
         for button,enabled in ((self.login_btn,not token),(self.finish_btn,flow and not token),
-                                 (self.catalog_btn,token),(self.prepare_btn,token and self.data is not None and bool(self.previews)),
+                                 (self.catalog_btn,token),(self.prepare_btn,token and self.data is not None and bool(self.primary)),
                                (self.publish_btn,token and self.release is not None),
                                (self.logout_btn,token or flow)):
             button.state(["!disabled"] if enabled and not self.busy else ["disabled"])
@@ -190,21 +239,15 @@ class PublisherApp(tk.Tk):
     def submit_release(self):
         if not self.release or not self.gate or not self.gate.token:
             return
-        release=self.release
+        release, proposal, package = self.release
         gate=self.gate
-        if not messagebox.askyesno("Quarantine only","Submit prepared ZIP for inspection? This does not publish a livery."):
+        if not messagebox.askyesno("Quarantine submission",
+                                   f"Send {proposal['name']} {proposal['version']} for inspection?"):
             return
         def work():
-            draft=json.loads((release/"release-draft.json").read_text(encoding="utf-8"))
-            package=draft["package"]
-            from publisher import digest
-            archive=release/f"{package['package_id']}-{package['version']}.zip"
-            if archive.stat().st_size!=package["size_bytes"] or digest(archive)!=package["sha256"]:
-                raise ValueError("Prepared archive changed; prepare again")
-            proposed={"aircraft_id":draft["aircraft_id"],"package_id":package["package_id"],
-                      "version":package["version"],"install_target":package["install_target"],
-                      "name":package["package_id"],"description":package.get("release_notes") or package["package_id"]}
-            return submit(gate,archive,proposed=proposed)
+            archive = release / f"{proposal['package_id']}-{proposal['version']}.zip"
+            return submit(gate, archive, proposed=proposal,
+                          expected_sha256=package["sha256"], expected_size=package["size_bytes"])
         self.run_task(work,self.quarantined)
 
     def quarantined(self,receipt):
@@ -214,4 +257,10 @@ class PublisherApp(tk.Tk):
         messagebox.showinfo("Quarantine receipt","Package accepted for inspection only. No publication occurred.")
 
 if __name__=="__main__":
-    PublisherApp().mainloop()
+    window = PublisherApp()
+    if sys.argv[1:] == ["--smoke-test"]:
+        window.update()
+        ready = window.winfo_viewable() and window.title() == "F99th Livery Publisher | v0.4.0-dev"
+        window.destroy()
+        sys.exit(0 if ready else 1)
+    window.mainloop()
