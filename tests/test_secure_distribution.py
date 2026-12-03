@@ -82,11 +82,40 @@ class StoreTests(unittest.TestCase):
         f,entry=self.store.open_package(self.uid,self.key.public_key())
         with f: self.assertEqual(f.read(),self.data)
         self.assertEqual(entry,p)
-        evidence=json.loads((self.store.packages/self.uid/"approval.json").read_text())
+        evidence_raw = (self.store.packages/self.uid/"approval.json").read_bytes()
+        self.assertEqual(p["approval_sha256"], hashlib.sha256(evidence_raw).hexdigest())
+        evidence = json.loads(evidence_raw)
+        self.assertEqual(evidence["decision"], "approved")
+        self.assertEqual(evidence["catalog_revision"], 1)
+        self.assertEqual(evidence["scan"]["archive_files_scanned"], 1)
         self.assertEqual(evidence["moderator"],"456")
         self.assertFalse(evidence["scan"]["publication_authorized"])
         with self.assertRaises(ValueError):
             self.approve()
+
+    def test_interrupted_catalog_commit_can_resume_after_a_fresh_scan(self):
+        with patch.object(self.store, "write_catalog", side_effect=OSError("fixture interruption")):
+            with self.assertRaises(OSError):
+                self.approve()
+        self.assertTrue((self.store.packages/self.uid/"approval.json").is_file())
+        self.assertEqual(self.catalog()["revision"], 0)
+        with self.assertRaises(FileNotFoundError):
+            self.store.open_package(self.uid, self.key.public_key())
+        with self.assertRaises(ValueError):
+            self.approve({**META, "name": "A different decision"})
+        self.assertEqual(self.scan.scan.call_count, 2)
+        restarted_store = Store(self.store.root)
+        restarted_store.approve(self.q, self.w, self.uid, self.scan, self.key, META, "456")
+        self.assertEqual(self.scan.scan.call_count, 4)
+        self.assertEqual(self.catalog()["revision"], 1)
+        with self.assertRaises(ValueError):
+            self.approve()
+
+    def test_approval_accepts_only_valid_display_metadata(self):
+        with self.assertRaisesRegex(ValueError, "name"):
+            self.approve({**META, "name": "First line" + chr(10) + "Second line"})
+        self.scan.scan.assert_not_called()
+        self.assertEqual(self.catalog()["revision"], 0)
 
     def test_scan_failure_cannot_approve(self):
         self.scan.scan.side_effect=ScanBlocked("scanner_alert")

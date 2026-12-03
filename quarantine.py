@@ -1,4 +1,5 @@
 """Development quarantine. No publication, execution, extraction or download API."""
+import errno
 import hashlib
 import hmac
 import json
@@ -7,7 +8,6 @@ import re
 import shutil
 import stat
 import struct
-import tempfile
 import threading
 import uuid
 import zipfile
@@ -16,6 +16,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from proposal import validate_proposal
 
 @dataclass(frozen=True)
 class Limits:
@@ -45,6 +47,50 @@ def part_ok(part):
 def no_link(path):
     info = path.lstat()
     return not stat.S_ISLNK(info.st_mode) and not (getattr(info,"st_file_attributes",0) & 0x400)
+
+@contextmanager
+def operator_lock(path, busy_message):
+    """Keep the lock filename stable. The OS releases the lock if its owner exits."""
+    if path.exists() and not no_link(path):
+        raise ValueError("Unsafe operator lock")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or getattr(info, "st_file_attributes", 0) & 0x400):
+            raise ValueError("Unsafe operator lock")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+            raise Busy(busy_message) from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def sync_directory(path):
+    # Windows does not offer portable directory fsync via Python's os module.
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def create_staging_directory(root, prefix):
+    # Inherit the provisioned parent ACL, including operator or broker read permissions.
+    path = root/(prefix+uuid.uuid4().hex)
+    path.mkdir(mode=0o750)
+    return path
+
 
 def validate_zip(path, limits):
     """Bound central directory before ZipFile parses it; stream-check each member."""
@@ -142,7 +188,8 @@ class Quarantine:
         if not root.is_absolute() or not root.is_dir() or not all(no_link(p) for p in (root,*root.parents)):
             raise ValueError("Quarantine requires a pre-provisioned absolute non-linked directory")
         root = root.resolve()
-        if root.is_relative_to(Path(__file__).resolve().parent):
+        source = Path(__file__).resolve().parent
+        if root.is_relative_to(source) or source.is_relative_to(root):
             raise ValueError("Quarantine must be outside the source directory")
         self.root, self.limits = root, limits
         self.lock = threading.Lock()
@@ -167,7 +214,7 @@ class Quarantine:
             if (len(items)>=self.limits.packages or used+length+4096>self.limits.quota
                     or shutil.disk_usage(self.root).free < length+4096+64*1024**2):
                 raise Busy("quarantine_capacity")
-            folder = Path(tempfile.mkdtemp(prefix=".incoming-",dir=self.root))
+            folder = create_staging_directory(self.root, ".incoming-")
             archive = folder/"package.zip"
             digest = hashlib.sha256()
             size = 0
@@ -188,6 +235,10 @@ class Quarantine:
                 raise Rejected("checksum_mismatch")
             details = validate_zip(archive,self.limits)
             def commit(discord_id, proposed=None):
+                if not isinstance(discord_id, str) or not re.fullmatch(r"[0-9]{1,22}", discord_id):
+                    raise Rejected("invalid_uploader")
+                if proposed is not None:
+                    validate_proposal(proposed)
                 upload_id = uuid.uuid4().hex
                 meta = {"upload_id":upload_id,"discord_id":discord_id,"sha256":actual,
                         "size_bytes":size,"status":"quarantined_pending_scan",
@@ -195,10 +246,12 @@ class Quarantine:
                 if proposed is not None:
                     meta["proposed"]=proposed
                 with (folder/"receipt.json").open("x",encoding="utf-8") as f:
-                    json.dump(meta,f,sort_keys=True)
+                    json.dump(meta,f,sort_keys=True,ensure_ascii=False)
                     f.flush()
                     os.fsync(f.fileno())
+                sync_directory(folder)
                 folder.rename(self.root/upload_id)
+                sync_directory(self.root)
                 return meta
             yield commit
         finally:

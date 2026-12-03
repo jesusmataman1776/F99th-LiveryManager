@@ -1,20 +1,21 @@
 """Submit a prepared ZIP to the development quarantine, never publish it."""
 import hashlib
-import base64
 import json
 from pathlib import Path
 import re
 import requests
 from discord_gate import Gate, AuthorizationError
+from proposal import encode_proposal
 
 MAX_UPLOAD = 256 * 1024**2
 
-def submit(gate: Gate, archive, proposed=None):
+def submit(gate: Gate, archive, proposed=None, *, expected_sha256=None, expected_size=None):
     if not gate.token:
         raise AuthorizationError("Discord sign-in required")
     path = Path(archive)
     if path.suffix.lower() != ".zip" or not path.is_file():
         raise ValueError("Select a ZIP package")
+    extra = {"X-F99th-Proposal": encode_proposal(proposed)} if proposed is not None else {}
     # Use the same open file for hashing and transmission; the server verifies both.
     with path.open("rb") as f:
         digest = hashlib.sha256()
@@ -27,12 +28,10 @@ def submit(gate: Gate, archive, proposed=None):
         if not length:
             raise ValueError("Empty package")
         expected = digest.hexdigest()
+        if ((expected_sha256 is not None and expected != expected_sha256)
+                or (expected_size is not None and length != expected_size)):
+            raise ValueError("Prepared archive changed. Prepare it again before submitting.")
         f.seek(0)
-        extra={}
-        if proposed is not None:
-            raw=json.dumps(proposed,ensure_ascii=True,separators=(",",":")).encode("ascii")
-            if len(raw)>1800: raise ValueError("Release proposal exceeds limit")
-            extra["X-F99th-Proposal"]=base64.b64encode(raw).decode("ascii")
         try:
             with requests.post(gate.base+"/uploads",data=f,headers={
                 "Authorization":"Bearer "+gate.token,
@@ -43,6 +42,8 @@ def submit(gate: Gate, archive, proposed=None):
                 if r.status_code in (401,403):
                     gate.clear()
                     raise AuthorizationError("Upload authorization denied")
+                if 500 <= r.status_code <= 599:
+                    raise RuntimeError("Quarantine submission outcome unconfirmed; do not retry blindly")
                 if r.status_code != 202:
                     raise RuntimeError("Quarantine submission rejected (HTTP %d)" % r.status_code)
                 raw = r.raw.read(65537,decode_content=True)

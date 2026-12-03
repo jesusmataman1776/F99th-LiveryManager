@@ -12,7 +12,8 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from quarantine import Limits, Rejected, Busy, no_link, part_ok, validate_zip
+from proposal import validate_proposal
+from quarantine import Limits, Rejected, Busy, no_link, operator_lock, part_ok, validate_zip
 
 class ScanBlocked(RuntimeError):
     pass
@@ -90,11 +91,22 @@ def read_receipt(folder, upload_id, limits):
         raise ScanBlocked("receipt_invalid") from None
     if (not isinstance(data,dict) or data.get("upload_id")!=upload_id
             or data.get("status")!="quarantined_pending_scan"
+            or not isinstance(data.get("discord_id"),str)
+            or not re.fullmatch(r"[0-9]{1,22}",data["discord_id"])
+            or not isinstance(data.get("received_at"),str)
+            or type(data.get("entries")) is not int or not 1<=data["entries"]
+            or type(data.get("livery_count")) is not int or not 1<=data["livery_count"]<=data["entries"]
+            or type(data.get("expanded_bytes")) is not int or not 1<=data["expanded_bytes"]
             or not isinstance(data.get("sha256"),str)
             or not re.fullmatch(r"[0-9a-f]{64}",data["sha256"])
             or type(data.get("size_bytes")) is not int
             or not 0<data["size_bytes"]<=limits.archive):
         raise ScanBlocked("receipt_invalid")
+    if "proposed" in data:
+        try:
+            validate_proposal(data["proposed"])
+        except ValueError:
+            raise ScanBlocked("receipt_invalid") from None
     return data
 
 def snapshot(source, dest, receipt, limits):
@@ -147,20 +159,14 @@ def inspect_upload(quarantine, workspace, upload_id, scanner, limits=Limits()):
     """Returns scan evidence only; the original quarantine receipt stays unchanged."""
     root=safe_directory(quarantine)
     work=safe_directory(workspace)
-    if overlaps(root,work) or overlaps(work,Path(__file__).resolve().parent):
+    source = Path(__file__).resolve().parent
+    if overlaps(root,work) or overlaps(work,source) or overlaps(root,source):
         raise ScanBlocked("workspace_not_isolated")
     if not isinstance(upload_id,str) or not re.fullmatch(r"[0-9a-f]{32}",upload_id):
         raise ScanBlocked("invalid_upload_id")
     folder=safe_directory(root/upload_id)
     receipt=read_receipt(folder,upload_id,limits)
-    # One inspection at a time. A crash leaves a lock for operator review.
-    lock=work/".inspection.lock"
-    try:
-        fd=os.open(lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
-    except FileExistsError:
-        raise Busy("inspection_busy") from None
-    try:
-        os.close(fd)
+    with operator_lock(work/".inspection.lock", "inspection_busy"):
         if shutil.disk_usage(work).free < receipt["size_bytes"]+limits.expanded+256*1024**2:
             raise ScanBlocked("inspection_capacity")
         with tempfile.TemporaryDirectory(prefix="inspect-",dir=work) as tmp:
@@ -172,14 +178,15 @@ def inspect_upload(quarantine, workspace, upload_id, scanner, limits=Limits()):
             scan_tmp.mkdir()
             snapshot(folder/"package.zip",archive,receipt,limits)
             details=validate_zip(archive,limits)
+            if any(receipt[field] != value for field, value in details.items()):
+                raise ScanBlocked("receipt_details_mismatch")
             scanner.scan(archive,1,scan_tmp)
             files=extract_bounded(archive,dest,limits,details)
             scanner.scan(dest,files,scan_tmp)
         return {"upload_id":upload_id,"sha256":receipt["sha256"],
                 "status":"scan_passed_pending_moderation","publication_authorized":False,
-                "files_scanned":files,"inspected_at":datetime.now(timezone.utc).isoformat()}
-    finally:
-        lock.unlink()
+                "files_scanned":files,"archive_files_scanned":1,**details,
+                "inspected_at":datetime.now(timezone.utc).isoformat()}
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)

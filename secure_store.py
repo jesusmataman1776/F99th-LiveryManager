@@ -15,10 +15,10 @@ import time
 import zipfile
 import shutil
 from pathlib import Path
-from contextlib import contextmanager
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives import serialization
-from quarantine import Limits, Busy, validate_zip
+from proposal import validate_proposal
+from quarantine import Limits, create_staging_directory, operator_lock, sync_directory, validate_zip
 from gallery import gallery_from_zip, validate_previews
 from quarantine_inspect import safe_directory, safe_file, overlaps, read_receipt, snapshot, inspect_upload, ClamAV
 from installer import validate_package, version
@@ -39,7 +39,15 @@ def public_key(path):
     return p
 
 def private_key(path):
-    p=serialization.load_pem_private_key(safe_file(path).read_bytes(),password=None)
+    path = safe_file(path)
+    info = path.stat()
+    if info.st_nlink != 1 or (os.name != "nt" and info.st_mode & 0o077):
+        raise ValueError("Private signing key must be restricted to the operator")
+    with path.open("rb") as key_file:
+        raw = key_file.read(8193)
+    if len(raw) > 8192:
+        raise ValueError("Private signing key exceeds limit")
+    p=serialization.load_pem_private_key(raw,password=None)
     if not isinstance(p,Ed25519PrivateKey):
         raise ValueError("Expected Ed25519 private key")
     return p
@@ -50,12 +58,22 @@ def validate_catalog(catalog):
         raise ValueError("Invalid catalog revision")
     ids=set()
     for a in catalog["aircraft"]:
+        package_ids = set()
         for p in a["packages"]:
             validate_package(a,p)
             fid=p["file_id"]
             if not re.fullmatch(r"[0-9a-f]{32}",fid) or fid in ids:
                 raise ValueError("Invalid or duplicate secure package ID")
             ids.add(fid)
+            if p["package_id"] in package_ids:
+                raise ValueError("Duplicate package ID for aircraft")
+            package_ids.add(p["package_id"])
+            if "creator" in p and (not isinstance(p["creator"], str)
+                                   or not re.fullmatch(r"[0-9]{1,22}", p["creator"])):
+                raise ValueError("Invalid catalog creator")
+            if "approval_sha256" in p and (not isinstance(p["approval_sha256"], str)
+                                           or not re.fullmatch(r"[0-9a-f]{64}", p["approval_sha256"])):
+                raise ValueError("Invalid approval evidence checksum")
             validate_previews(p.get("previews",[]))
     return catalog
 
@@ -106,15 +124,8 @@ class Store:
         self.packages=safe_directory(self.root/"packages")
         self.catalog=self.root/"catalog.signed.json"
 
-    @contextmanager
     def lock(self):
-        lock=self.root/".moderation.lock"
-        fd=os.open(lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
-        try:
-            os.close(fd)
-            yield
-        finally:
-            lock.unlink()
+        return operator_lock(self.root/".moderation.lock", "moderation_busy")
 
     def envelope(self,key):
         envelope=bounded_json(self.catalog)
@@ -130,6 +141,7 @@ class Store:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp,self.catalog)
+            sync_directory(self.root)
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -184,25 +196,27 @@ class Store:
         with self.lock():
             if (self.packages/upload_id).exists(): raise ValueError("Upload already stored")
             receipt=read_receipt(safe_directory(q/upload_id),upload_id,Limits())
-            with path.open("xb") as f:
-                f.write(canonical({"upload_id":upload_id,"sha256":receipt["sha256"],"moderator":moderator,
-                                   "reason":reason,"status":"rejected","decided_at":int(time.time())}))
-                f.flush()
-                os.fsync(f.fileno())
+            if path.exists():
+                raise ValueError("Upload already rejected")
+            decision = {"upload_id": upload_id, "sha256": receipt["sha256"], "moderator": moderator,
+                        "reason": reason, "status": "rejected", "decided_at": int(time.time())}
+            with tempfile.TemporaryDirectory(prefix=".decision-", dir=self.root) as temp:
+                staged = Path(temp)/"decision.json"
+                with staged.open("xb") as output:
+                    output.write(canonical(decision))
+                    output.flush()
+                    os.fsync(output.fileno())
+                staged.replace(path)
+                sync_directory(self.root)
 
     def approve(self,quarantine,workspace,upload_id,scanner,key,metadata,moderator):
         if not re.fullmatch(r"[0-9a-f]{32}",upload_id) or not re.fullmatch(r"[0-9]{1,22}",moderator):
             raise ValueError("Invalid upload or moderator ID")
         q=safe_directory(quarantine)
         w=safe_directory(workspace)
-        if overlaps(self.root,q) or overlaps(self.root,w):
+        if overlaps(self.root,q) or overlaps(self.root,w) or overlaps(q,w):
             raise ValueError("Storage must be separate")
-        if not isinstance(metadata,dict) or set(metadata)!={"aircraft_id","package_id","version","install_target","name","description"}:
-            raise ValueError("Invalid approval metadata")
-        for field,maxlen in (("name",120),("description",2000)):
-            val=metadata[field]
-            if not isinstance(val,str) or not val.strip() or len(val)>maxlen or any(ord(c)<32 and c not in "\n\t" for c in val):
-                raise ValueError("Invalid descriptive metadata")
+        validate_proposal(metadata)
         with self.lock():
             catalog=verify_catalog(bounded_json(self.catalog),key.public_key())
             folder=safe_directory(q/upload_id)
@@ -210,12 +224,6 @@ class Store:
             if self.rejection_path(upload_id).exists(): raise ValueError("Upload rejected")
             if receipt.get("proposed") is not None and receipt["proposed"]!=metadata:
                 raise ValueError("Approval metadata differs from submitted proposal")
-            if len(list(self.packages.iterdir()))>=2000 or shutil.disk_usage(self.packages).free<receipt["size_bytes"]+128*1024**2:
-                raise ValueError("Approved storage capacity")
-            report=inspect_upload(q,w,upload_id,scanner)
-            if (report.get("status")!="scan_passed_pending_moderation" or report.get("publication_authorized") is not False
-                    or report.get("sha256")!=receipt["sha256"] or report.get("upload_id")!=upload_id):
-                raise ValueError("Scan evidence mismatch")
             # Individual-livery distribution only.
             if receipt.get("livery_count")!=1:
                 raise ValueError("Approve one livery per package")
@@ -229,28 +237,71 @@ class Store:
             old=[x for x in a["packages"] if x["package_id"]==p["package_id"]]
             if old and (len(old)!=1 or version(p["version"])<=version(old[0]["version"]) or p["install_target"]!=old[0]["install_target"]):
                 raise ValueError("Version or target conflict")
-            final=self.packages/upload_id
+            final = self.packages/upload_id
+            next_revision = catalog["revision"] + 1
             if final.exists():
-                raise ValueError("Immutable upload already stored")
-            # A crash before signed catalog replacement leaves an unreachable package.
-            with tempfile.TemporaryDirectory(prefix=".approval-",dir=self.packages) as tmp:
-                staged=Path(tmp)/"record"
-                staged.mkdir()
-                snapshot(folder/"package.zip",staged/"package.zip",receipt,Limits())
-                details=validate_zip(staged/"package.zip",Limits())
-                if details["livery_count"]!=1: raise ValueError("Approve one livery per package")
-                with zipfile.ZipFile(staged/"package.zip") as z:
-                    root=z.infolist()[0].filename.split("/")[0]
-                    p["previews"]=gallery_from_zip(z,root,staged)
-                evidence={"receipt":receipt,"scan":report,"moderator":moderator,"approved_at":int(time.time()),"metadata":metadata}
-                with (staged/"approval.json").open("xb") as f:
-                    f.write(canonical(evidence))
-                    f.flush()
-                    os.fsync(f.fileno())
+                # Only an interrupted operation for the next unpublished revision can be retried.
+                previous = bounded_json(safe_directory(final)/"approval.json")
+                if (not isinstance(previous, dict)
+                        or previous.get("catalog_revision") != next_revision
+                        or previous.get("receipt") != receipt
+                        or previous.get("metadata") != metadata
+                        or previous.get("moderator") != moderator):
+                    raise ValueError("Immutable upload already stored; review signed catalog and evidence")
+            if ((not final.exists() and len(list(self.packages.iterdir())) >= 2000)
+                    or shutil.disk_usage(self.packages).free < receipt["size_bytes"] + 128*1024**2):
+                raise ValueError("Approved storage capacity")
+            report = inspect_upload(q, w, upload_id, scanner)
+            if (report.get("status") != "scan_passed_pending_moderation"
+                    or report.get("publication_authorized") is not False
+                    or report.get("sha256") != receipt["sha256"]
+                    or report.get("upload_id") != upload_id
+                    or report.get("archive_files_scanned") != 1
+                    or type(report.get("files_scanned")) is not int
+                    or not 1 <= report["files_scanned"] <= receipt["entries"]
+                    or any(report.get(field) != receipt[field]
+                           for field in ("entries", "expanded_bytes", "livery_count"))):
+                raise ValueError("Scan evidence mismatch")
+            tmp = create_staging_directory(self.packages, ".approval-")
+            try:
+                staged = tmp/"record"
+                staged.mkdir(mode=0o750)
+                archive = staged/"package.zip"
+                snapshot(folder/"package.zip", archive, receipt, Limits())
+                with archive.open("r+b") as package_file:
+                    os.fsync(package_file.fileno())
+                details = validate_zip(archive, Limits())
+                if any(receipt[field] != value for field, value in details.items()):
+                    raise ValueError("Receipt details changed")
+                with zipfile.ZipFile(archive) as z:
+                    root = z.infolist()[0].filename.split("/")[0]
+                    p["previews"] = gallery_from_zip(z, root, staged)
+                for preview in staged.glob("*.jpg"):
+                    with preview.open("r+b") as image:
+                        os.fsync(image.fileno())
+                evidence = {
+                    "schema": 1, "decision": "approved", "catalog_revision": next_revision,
+                    "receipt": receipt, "scan": report, "moderator": moderator,
+                    "approved_at": int(time.time()), "metadata": metadata, "previews": p["previews"],
+                }
+                evidence_raw = canonical(evidence)
+                p["approval_sha256"] = hashlib.sha256(evidence_raw).hexdigest()
+                with (staged/"approval.json").open("xb") as output:
+                    output.write(evidence_raw)
+                    output.flush()
+                    os.fsync(output.fileno())
+                sync_directory(staged)
+                if final.exists():
+                    # The previous attempt is unreachable from the catalog and held in the
+                    # temporary directory until the replacement is ready.
+                    final.rename(tmp/"interrupted")
                 staged.rename(final)
+                sync_directory(self.packages)
+            finally:
+                shutil.rmtree(tmp)
             a["packages"]=[x for x in a["packages"] if x["package_id"]!=p["package_id"]]+[p]
             a["enabled"]=True
-            catalog["revision"]+=1
+            catalog["revision"] = next_revision
             self.write_catalog(catalog,key)
             return p
 
@@ -258,7 +309,7 @@ class Store:
         if not re.fullmatch(r"[0-9a-f]{32}",upload_id) or type(index) is not int or not 1<=index<=5 or kind not in ("full","thumb"):
             raise FileNotFoundError()
         catalog=verify_catalog(self.envelope(key),key)
-        entry=next((p for a in catalog["aircraft"] for p in a["packages"] if p["file_id"]==upload_id),None)
+        entry=next((p for a in catalog["aircraft"] if a["visible"] for p in a["packages"] if p["file_id"]==upload_id),None)
         if entry is None: raise FileNotFoundError()
         image=next((p[kind] for p in entry.get("previews",[]) if p["index"]==index),None)
         if image is None: raise FileNotFoundError()
@@ -272,7 +323,7 @@ class Store:
         if not re.fullmatch(r"[0-9a-f]{32}",upload_id):
             raise FileNotFoundError()
         catalog=verify_catalog(self.envelope(key),key)
-        entry=next((p for a in catalog["aircraft"] for p in a["packages"] if p["file_id"]==upload_id),None)
+        entry=next((p for a in catalog["aircraft"] if a["visible"] for p in a["packages"] if p["file_id"]==upload_id),None)
         if entry is None:
             raise FileNotFoundError()
         path=safe_file(self.packages/upload_id/"package.zip")
@@ -317,7 +368,13 @@ def main():
         store.reject(a.quarantine,a.upload_id,a.moderator,a.reason)
         return 0
     if not a.key: cli.error("--key is required for initialize, renew and approve")
-    key=private_key(a.key)
+    key_path = safe_file(a.key).resolve()
+    private_only = [store.root, Path(__file__).resolve().parent]
+    if a.action == "approve":
+        private_only.extend((safe_directory(a.quarantine), safe_directory(a.workspace)))
+    if any(key_path.is_relative_to(root) for root in private_only):
+        cli.error("--key must be outside source, approved, quarantine and inspection directories")
+    key=private_key(key_path)
     if a.action=="renew":
         store.renew(key)
     elif a.action=="initialize":

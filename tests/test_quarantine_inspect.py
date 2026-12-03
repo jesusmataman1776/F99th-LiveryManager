@@ -4,6 +4,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -11,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from quarantine import Limits, Quarantine, Rejected, Busy, validate_zip
+from quarantine import Limits, Quarantine, Rejected, Busy, operator_lock, validate_zip
 from quarantine_inspect import ClamAV, ScanBlocked, inspect_upload, extract_bounded
 
 def zip_bytes(entries=None):
@@ -56,26 +57,26 @@ class InspectionTests(unittest.TestCase):
         self.assertEqual(report["files_scanned"],2)
         self.assertEqual(self.scanner.scan.call_count,2)
         self.assertEqual(json.loads((self.folder/"receipt.json").read_text()),self.receipt)
-        self.assertEqual(list(self.work.iterdir()),[])
+        self.assertEqual(list(self.work.iterdir()),[self.work/".inspection.lock"])
 
     def test_archive_alert_prevents_extraction(self):
         self.scanner.scan.side_effect=ScanBlocked("scanner_alert")
         with self.assertRaisesRegex(ScanBlocked,"scanner_alert"):
             self.inspect()
         self.scanner.scan.assert_called_once()
-        self.assertEqual(list(self.work.iterdir()),[])
+        self.assertEqual(list(self.work.iterdir()),[self.work/".inspection.lock"])
 
     def test_extracted_alert_blocks(self):
         self.scanner.scan.side_effect=[{},ScanBlocked("scanner_alert")]
         with self.assertRaises(ScanBlocked):
             self.inspect()
-        self.assertEqual(list(self.work.iterdir()),[])
+        self.assertEqual(list(self.work.iterdir()),[self.work/".inspection.lock"])
 
     def test_scanner_outage_blocks(self):
         self.scanner.scan.side_effect=ScanBlocked("scanner_unavailable")
         with self.assertRaises(ScanBlocked):
             self.inspect()
-        self.assertEqual(list(self.work.iterdir()),[])
+        self.assertEqual(list(self.work.iterdir()),[self.work/".inspection.lock"])
 
     def test_tampered_archive_blocks_before_scan(self):
         (self.folder/"package.zip").write_bytes(b"X"+self.data[1:])
@@ -130,12 +131,26 @@ class InspectionTests(unittest.TestCase):
         with self.assertRaises(ScanBlocked):
             inspect_upload(self.root,self.root,self.uid,self.scanner)
 
-    def test_busy_does_not_remove_existing_lock(self):
-        lock=self.work/".inspection.lock"
-        lock.write_text("existing")
-        with self.assertRaises(Busy):
-            self.inspect()
-        self.assertEqual(lock.read_text(),"existing")
+    def test_competing_inspection_preserves_lock_and_can_retry(self):
+        lock = self.work/".inspection.lock"
+        with operator_lock(lock, "fixture_busy"):
+            with self.assertRaises(Busy):
+                self.inspect()
+            self.assertTrue(lock.is_file())
+        self.assertEqual(self.inspect()["files_scanned"], 2)
+        self.assertTrue(lock.is_file())
+
+    def test_inspection_lock_releases_after_process_exit(self):
+        lock = self.work/".inspection.lock"
+        program = (
+            "import os, sys; from pathlib import Path; from quarantine import operator_lock\n"
+            "with operator_lock(Path(sys.argv[1]), 'fixture_busy'):\n"
+            "    os._exit(0)\n"
+        )
+        subprocess.run([sys.executable, "-c", program, str(lock)],
+                       cwd=Path(__file__).resolve().parents[1], check=True, timeout=10)
+        self.assertTrue(lock.is_file())
+        self.assertEqual(self.inspect()["files_scanned"], 2)
 
     def test_bad_receipt_blocks(self):
         (self.folder/"receipt.json").write_text("{}")
@@ -147,7 +162,7 @@ class InspectionTests(unittest.TestCase):
         with patch("quarantine_inspect.shutil.disk_usage",return_value=Mock(free=0)):
             with self.assertRaisesRegex(ScanBlocked,"capacity"):
                 self.inspect()
-        self.assertEqual(list(self.work.iterdir()),[])
+        self.assertEqual(list(self.work.iterdir()),[self.work/".inspection.lock"])
 
 class ScannerTests(unittest.TestCase):
     def setUp(self):

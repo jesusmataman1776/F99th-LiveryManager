@@ -322,6 +322,20 @@ class ClientTests(unittest.TestCase):
                 self.assertFalse(post.call_args.kwargs["allow_redirects"])
                 self.assertEqual(post.call_args.kwargs["headers"]["X-Content-SHA256"],receipt["sha256"])
 
+    def test_prepared_archive_change_stops_before_request(self):
+        gate = Gate("https://auth-test.invalid")
+        gate.token = "s" * 64
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/"package.zip"
+            data = archive()
+            path.write_bytes(data)
+            with patch("publisher_upload.requests.post") as post:
+                with self.assertRaisesRegex(ValueError, "Prepared archive changed"):
+                    submit(gate, path, expected_sha256="0"*64, expected_size=len(data))
+                with self.assertRaisesRegex(ValueError, "Prepared archive changed"):
+                    submit(gate, path, expected_sha256=hashlib.sha256(data).hexdigest(), expected_size=1)
+                post.assert_not_called()
+
     def test_no_session(self):
         with self.assertRaises(AuthorizationError):
             submit(Gate("https://auth-test.invalid"),"missing.zip")

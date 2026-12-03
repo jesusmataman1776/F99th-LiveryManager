@@ -1,6 +1,5 @@
 """Single-process development OAuth broker; deploy behind trusted HTTPS."""
 import hashlib
-import base64
 import json
 from datetime import datetime, timezone
 import logging
@@ -15,7 +14,9 @@ from urllib.parse import urlencode, urlsplit
 import requests
 from flask import Flask, request, jsonify, redirect, abort, g, send_file
 from auth_policy import GUILD_ID, POLICY, member_allowed
+from proposal import decode_proposal
 from quarantine import Quarantine, Rejected, Busy, Limits
+from quarantine_inspect import overlaps
 from secure_store import Store, public_key
 
 API = "https://discord.com/api/v10"
@@ -47,6 +48,8 @@ def create_app(clock=None):
     if bool(store_path)!=bool(pubkey_path):
         raise ValueError("Incomplete secure distribution configuration")
     store=Store(store_path) if store_path else None
+    if quarantine and store and overlaps(quarantine.root, store.root):
+        raise ValueError("Quarantine and approved storage must be separate")
     catalog_key=public_key(pubkey_path) if pubkey_path else None
     flows, states, sessions = {}, {}, {}
     lock = threading.RLock()
@@ -264,21 +267,8 @@ def create_app(clock=None):
         encoded=request.headers.get("X-F99th-Proposal")
         if encoded is not None:
             try:
-                if len(encoded)>2800: raise ValueError()
-                raw=base64.b64decode(encoded,validate=True)
-                if len(raw)>1800: raise ValueError()
-                proposed=json.loads(raw)
-                if not isinstance(proposed,dict) or set(proposed)!={"aircraft_id","package_id","version","install_target","name","description"}:
-                    raise ValueError()
-                if any(not isinstance(v,str) or not v.strip() or len(v)>500 for v in proposed.values()):
-                    raise ValueError()
-                from installer import component, version
-                for field in ("aircraft_id","package_id"):
-                    if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}",proposed[field]): raise ValueError()
-                version(proposed["version"])
-                component(proposed["install_target"])
-                if len(proposed["name"])>120: raise ValueError()
-            except Exception:
+                proposed = decode_proposal(encoded)
+            except (ValueError, RecursionError):
                 abort(400)
         try:
             with quarantine.stage(request.stream,length,checksum) as commit:
