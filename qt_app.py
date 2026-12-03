@@ -130,7 +130,7 @@ class Manager(QWidget):
     def begin_login(self):
         self.reset_auth()
         try:
-            self.gate=Gate(os.environ.get("F99TH_AUTH_URL",""))
+            self.gate=Gate(os.environ.get("F99TH_AUTH_URL", "https://f99th3.tailaa6e95.ts.net:8443"))
         except Exception as exc:
             self.status.setText(str(exc))
             return
