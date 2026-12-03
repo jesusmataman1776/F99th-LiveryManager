@@ -1,266 +1,247 @@
-"""Desktop administrator console for controlled release publication."""
-import json
-import os
-import queue
+"""Qt Publisher for individual liveries in the public F99th Drive catalog."""
 import sys
-import threading
-import webbrowser
 from pathlib import Path
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+    QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
+)
+
+from app import STATE
 from publisher import prepare
-from proposal import validate_proposal
-from secure_client import remote_catalog
-from discord_gate import Gate
-from publisher_upload import submit
+from publisher_drive import catalog, connect, publish
+from qt_app import Worker
 from updater import logger
 
-class PublisherApp(tk.Tk):
+
+class Publisher(QWidget):
     def __init__(self):
         super().__init__()
-        self.title("F99th Livery Publisher | v0.4.0-dev")
-        self.geometry("850x760")
-        self.minsize(700,690)
-        self.primary = None
-        self.additional = ()
-        self.data=None
-        self.release=None
-        self.gate=None
-        self.busy=False
-        self.events=queue.Queue()
-        self.log=logger(Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"F99th"/"Publisher"/"quarantine-development.log")
-        ttk.Label(self,text="F99TH LIVERY PUBLISHER",font=("Segoe UI",21,"bold")).pack(pady=15)
-        ttk.Label(self,text="Development quarantine submission only").pack()
-        body=ttk.Frame(self,padding=20)
-        body.pack(fill="both",expand=True)
-        body.columnconfigure(1,weight=1)
-        self.controls=[]
-        def button(row,text,command,col=2):
-            w=ttk.Button(body,text=text,command=command)
-            w.grid(row=row,column=col,padx=5,pady=5,sticky="ew")
-            self.controls.append(w)
-            return w
-        self.auth=tk.StringVar(value="Not connected")
-        ttk.Label(body,textvariable=self.auth).grid(row=0,column=0,columnspan=2,sticky="w")
-        self.catalog_btn=button(0,"Load signed catalog",self.load_catalog)
-        self.aircraft=tk.StringVar()
-        self.target=tk.StringVar()
-        self.package=tk.StringVar()
-        self.ver=tk.StringVar(value="1.0.0")
-        self.source=tk.StringVar()
-        self.output=tk.StringVar()
-        self.notes=tk.StringVar()
-        self.display_name = tk.StringVar()
-        for row,label,var in [(1,"Aircraft",self.aircraft),(2,"DCS target",self.target),(3,"Package ID",self.package),(4,"New version",self.ver),(5,"Source folder",self.source),(6,"Output folder",self.output),(7,"Description",self.notes),(8,"Livery display name",self.display_name)]:
-            ttk.Label(body,text=label).grid(row=row,column=0,sticky="w",pady=5)
-            if row in (1,2):
-                w=ttk.Combobox(body,textvariable=var,state="readonly")
-                if row==1:
-                    self.airbox=w
-                    w.bind("<<ComboboxSelected>>",self.choose_aircraft)
-                else: self.targetbox=w
-            else: w=ttk.Entry(body,textvariable=var)
-            w.grid(row=row,column=1,sticky="ew",pady=5)
-            self.controls.append(w)
-        button(5,"Browse",lambda:self.browse(self.source))
-        button(6,"Browse",lambda:self.browse(self.output))
-        self.preview_status = tk.StringVar(value="No primary screenshot selected")
-        ttk.Label(body,textvariable=self.preview_status,wraplength=540).grid(row=9,column=0,columnspan=2,sticky="w")
-        button(9,"Choose primary",self.choose_primary)
-        self.additional_status = tk.StringVar(value="0 additional screenshots")
-        ttk.Label(body,textvariable=self.additional_status).grid(row=10,column=0,sticky="w")
-        button(10,"Clear additional",self.clear_additional,1)
-        button(10,"Choose up to four additional",self.choose_additional)
-        self.prepare_btn=button(12,"Prepare individual livery",self.prepare_release,1)
-        self.login_btn=button(11,"Discord sign-in",self.begin_discord,0)
-        self.finish_btn=button(11,"Complete sign-in",self.finish_discord,2)
-        self.publish_btn=button(13,"Submit to quarantine",self.submit_release,1)
-        self.logout_btn=button(13,"Discord sign-out",self.logout_discord,2)
-        self.status=tk.StringVar(value="Sign in with Discord and load the signed catalog.")
-        ttk.Label(body,textvariable=self.status,wraplength=760).grid(row=14,column=0,columnspan=3,sticky="w",pady=15)
-        for field in (self.aircraft, self.target, self.package, self.ver, self.source,
-                      self.output, self.notes, self.display_name):
-            field.trace_add("write", self.invalidate_release)
-        self.sync_auth()
-        self.protocol("WM_DELETE_WINDOW",self.close)
-        self.after(100,self.poll)
-    def browse(self,var):
-        path=filedialog.askdirectory(mustexist=True)
-        if path: var.set(path)
-    def close(self):
-        if not self.busy: self.destroy()
-    def run_task(self,fn,done):
-        if self.busy: return
-        self.busy=True
-        for w in self.controls: w.state(["disabled"])
-        def work():
-            try: self.events.put((done,fn(),None))
-            except Exception as e: self.events.put((done,None,str(e)))
-        threading.Thread(target=work,daemon=True).start()
-    def poll(self):
-        try:
-            done,value,error=self.events.get_nowait()
-            self.busy=False
-            for w in self.controls: w.state(["!disabled"])
-            if error:
-                self.log.error("%s",error)
-                self.status.set(error)
-                messagebox.showerror("Operation failed",error)
-            else: done(value)
-            self.sync_auth()
-        except queue.Empty: pass
-        self.after(100,self.poll)
-    def invalidate_release(self, *_):
-        if self.release is not None:
-            self.release = None
-            self.status.set("Release details changed. Prepare the package again before submitting.")
-        self.sync_auth()
+        self.setWindowTitle("F99th Livery Publisher | v0.4.0")
+        self.resize(950, 625)
+        self.service = self.data = self.release = self.worker = None
+        self.log = logger(STATE.parent.parent / "Publisher" / "publication.log")
 
-    def choose_primary(self):
-        path = filedialog.askopenfilename(title="Primary DCS screenshot",filetypes=[("PNG or JPEG","*.png *.jpg *.jpeg")])
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 24, 28, 24)
+        heading = QLabel("F99TH  /  LIVERY PUBLISHER")
+        heading.setObjectName("heading")
+        layout.addWidget(heading)
+        layout.addWidget(QLabel("FLIGHT OPERATIONS  •  BUILD 0.4.0"))
+        layout.addSpacing(10)
+        toolbar = QHBoxLayout()
+        self.connect_button = self.button("Connect Google Drive", "Choose a Google Desktop OAuth client JSON file and sign in as a catalog editor.", self.connect_drive)
+        self.refresh_button = self.button("Refresh catalog", "Read the current catalog and verified aircraft destinations from Drive.", self.refresh_catalog)
+        toolbar.addWidget(self.connect_button)
+        toolbar.addWidget(self.refresh_button)
+        layout.addLayout(toolbar)
+
+        form = QFormLayout()
+        self.aircraft = QComboBox()
+        self.aircraft.setToolTip("Choose the aircraft. Its catalog entry sets the Drive upload folder.")
+        self.target = QComboBox()
+        self.target.setToolTip("Choose a verified DCS installation folder for this aircraft.")
+        self.package = QLineEdit()
+        self.package.setPlaceholderText("f99th-hornet-general")
+        self.package.setToolTip("Use a stable ID for this skin. Keep the same ID when updating it.")
+        self.name = QLineEdit()
+        self.name.setToolTip("Name that appears under the aircraft in the Manager.")
+        self.version = QLineEdit("1.0.0")
+        self.version.setToolTip("Use major.minor.patch. An existing package requires a newer version.")
+        self.source = QLineEdit()
+        self.source.setReadOnly(True)
+        self.source.setToolTip("Select the individual livery folder containing description.lua.")
+        self.output = QLineEdit(str(Path.home() / "Downloads" / "F99th-Livery-Releases"))
+        self.output.setToolTip("Destination for the ZIP, release draft, and catalog backups.")
+        self.notes = QPlainTextEdit()
+        self.notes.setMaximumHeight(88)
+        self.notes.setToolTip("Describe this livery or what changed in this version.")
+        self.form_fields = [self.aircraft, self.target, self.package, self.name, self.version, self.source, self.output, self.notes]
+        form.addRow("Aircraft", self.aircraft)
+        form.addRow("DCS target", self.target)
+        form.addRow("Package ID", self.package)
+        form.addRow("Livery display name", self.name)
+        form.addRow("Version", self.version)
+        form.addRow("Livery folder", self.directory_row(self.source, "Choose individual livery folder"))
+        form.addRow("Output folder", self.directory_row(self.output, "Choose release output folder"))
+        form.addRow("Release notes", self.notes)
+        layout.addLayout(form)
+
+        actions = QHBoxLayout()
+        self.prepare_button = self.button("Prepare livery ZIP", "Build and check one ZIP for this livery. This step writes local files.", self.prepare_release)
+        self.publish_button = self.button("Upload and publish", "Upload the prepared ZIP to the selected aircraft folder. Update the live catalog only after download verification.", self.publish_release)
+        self.publish_button.setObjectName("primary")
+        actions.addWidget(self.prepare_button)
+        actions.addWidget(self.publish_button)
+        layout.addLayout(actions)
+
+        self.status = QLabel("Connect Google Drive to load the aircraft catalog.")
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        layout.addStretch()
+        self.aircraft.currentIndexChanged.connect(self.choose_aircraft)
+        self.target.currentIndexChanged.connect(self.invalidate)
+        for widget in (self.package, self.name, self.version, self.source, self.output, self.notes):
+            widget.textChanged.connect(self.invalidate)
+        self.sync()
+
+    def button(self, label, tip, callback):
+        widget = QPushButton(label)
+        widget.setToolTip(tip)
+        widget.clicked.connect(callback)
+        return widget
+
+    def directory_row(self, field, caption):
+        row = QHBoxLayout()
+        row.addWidget(field)
+        row.addWidget(self.button("Browse", field.toolTip(), lambda: self.browse(field, caption)))
+        return row
+
+    def browse(self, field, caption):
+        if self.worker:
+            return
+        path = QFileDialog.getExistingDirectory(self, caption, field.text())
         if path:
-            self.set_screenshots(path, self.additional)
+            field.setText(path)
 
-    def choose_additional(self):
-        paths = filedialog.askopenfilenames(title="Additional DCS screenshots",filetypes=[("PNG or JPEG","*.png *.jpg *.jpeg")])
-        if paths:
-            self.set_screenshots(self.primary, tuple(paths))
+    def invalidate(self):
+        if self.release:
+            self.release = None
+            self.status.setText("Fields changed. Prepare a new ZIP before publishing.")
+        self.sync()
 
-    def clear_additional(self):
-        self.set_screenshots(self.primary, ())
+    def sync(self):
+        busy = self.worker is not None
+        self.connect_button.setEnabled(not busy)
+        self.refresh_button.setEnabled(not busy and self.service is not None)
+        for widget in self.form_fields:
+            widget.setEnabled(not busy)
+        self.prepare_button.setEnabled(not busy and self.target.count() > 0 and self.data is not None)
+        self.publish_button.setEnabled(not busy and self.service is not None and self.release is not None)
 
-    def set_screenshots(self, primary, additional):
-        if len(additional) > 4:
-            messagebox.showerror("Too many screenshots", "Select up to four additional images.")
+    def task(self, work, done, message):
+        self.status.setText(message)
+        self.worker = Worker(work)
+        self.worker.result.connect(done)
+        self.worker.failed.connect(self.failure)
+        self.worker.finished.connect(self.finished)
+        self.sync()
+        self.worker.start()
+
+    def failure(self, error):
+        self.status.setText(str(error))
+        self.log.warning("Publisher operation failed: %s", type(error).__name__)
+
+    def finished(self):
+        worker, self.worker = self.worker, None
+        worker.deleteLater()
+        self.sync()
+
+    def connect_drive(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select Google Desktop OAuth client JSON", "", "JSON files (*.json)")
+        if not path:
             return
-        paths = [Path(path).resolve() for path in (primary, *additional) if path]
-        if len(set(paths)) != len(paths):
-            messagebox.showerror("Duplicate screenshots", "Choose a different image for each slot.")
-            return
-        self.primary, self.additional = primary, additional
-        self.preview_status.set(Path(primary).name if primary else "No primary screenshot selected")
-        self.additional_status.set(f"{len(additional)} additional screenshots")
-        self.invalidate_release()
 
-    def load_catalog(self):
-        if not self.gate or not self.gate.token: return
-        self.release=None
-        self.status.set("Loading signed catalog...")
-        self.run_task(lambda:remote_catalog(self.gate),self.connected)
-    def connected(self,value):
-        self.data=value
-        self.auth.set("Connected | manifest revision "+str(self.data["revision"]))
-        self.airbox["values"]=[a["aircraft_id"]+" | "+a["name"] for a in self.data["aircraft"]]
-        self.aircraft.set("")
-        self.target.set("")
-        self.status.set("Select aircraft and verified installation target.")
-    def choose_aircraft(self,event=None):
-        if not self.data: return
-        ident=self.aircraft.get().split(" | ")[0]
-        a=next(a for a in self.data["aircraft"] if a["aircraft_id"]==ident)
-        targets=a["install_targets"] if a["targets_verified"] else []
-        self.targetbox["values"]=targets
-        self.target.set(targets[0] if targets else "")
-        self.package.set(a["packages"][0]["package_id"] if len(a["packages"])==1 else "")
-        self.status.set("Choose a newer package version." if targets else "Target is not verified; publication blocked.")
+        def work():
+            service = connect(path)
+            return service, catalog(service)
+
+        def done(result):
+            self.service, data = result
+            self.show_catalog(data)
+
+        self.task(work, done, "Complete Google sign-in in your browser.")
+
+    def refresh_catalog(self):
+        self.task(lambda: catalog(self.service), self.show_catalog, "Reading the Drive catalog…")
+
+    def show_catalog(self, data):
+        previous = self.aircraft.currentData()
+        self.invalidate()
+        self.data = data
+        self.aircraft.clear()
+        for aircraft in data["aircraft"]:
+            if aircraft["visible"] and aircraft["targets_verified"] and aircraft.get("drive_folder_id"):
+                self.aircraft.addItem(aircraft["name"], aircraft["aircraft_id"])
+        self.aircraft.setCurrentIndex(max(0, self.aircraft.findData(previous)))
+        self.choose_aircraft()
+        self.status.setText(f"Google Drive connected. Catalog revision {data['revision']}.")
+
+    def choose_aircraft(self):
+        ident = self.aircraft.currentData()
+        self.target.clear()
+        if self.data:
+            for aircraft in self.data["aircraft"]:
+                if aircraft["aircraft_id"] == ident:
+                    self.target.addItems(aircraft["install_targets"])
+                    break
+        self.invalidate()
+
     def prepare_release(self):
-        if not self.data or not self.gate or not self.gate.token: return
-        if not self.primary:
-            messagebox.showerror("Screenshot required","Select a primary DCS screenshot.")
+        self.release = None
+        ident, target = self.aircraft.currentData(), self.target.currentText()
+        package = self.package.text().strip()
+        name = self.name.text().strip()
+        version = self.version.text().strip()
+        source = self.source.text().strip()
+        output = self.output.text().strip()
+        notes = self.notes.toPlainText().strip()
+        if not all((ident, target, package, name, version, source, output)):
+            self.status.setText("Complete the aircraft, target, package ID, name, version, and folder fields.")
+            self.sync()
             return
-        if not all(v.get().strip() for v in (self.aircraft,self.target,self.package,self.ver,self.source,self.output)):
-            messagebox.showerror("Missing fields","Complete aircraft, target, package, version and directory fields.")
-            return
-        proposal = {
-            "aircraft_id": self.aircraft.get().split(" | ")[0],
-            "package_id": self.package.get().strip(),
-            "version": self.ver.get().strip(),
-            "install_target": self.target.get(),
-            "name": self.display_name.get().strip(),
-            "description": self.notes.get().strip(),
-        }
-        source, output = self.source.get(), self.output.get()
-        self.release=None
-        self.status.set("Preparing and checking archive...")
-        previews = (self.primary, *self.additional)
+        data = self.data
+
         def work():
-            validate_proposal(proposal)
-            path = prepare(self.data, proposal["aircraft_id"], proposal["install_target"],
-                           proposal["package_id"], proposal["version"], source, output,
-                           proposal["description"], preview_paths=previews)
-            draft = json.loads((path / "release-draft.json").read_text(encoding="utf-8"))
-            return path, proposal, draft["package"]
-        self.run_task(work,self.prepared)
-    def prepared(self,result):
-        self.release = result
-        path, proposal, _ = result
-        self.status.set(f"Prepared {proposal['name']} {proposal['version']} at {path}")
-        self.log.info("Prepared %s",path)
-    def sync_auth(self):
-        token = bool(self.gate and self.gate.token)
-        flow = bool(self.gate and self.gate.flow)
-        for button,enabled in ((self.login_btn,not token),(self.finish_btn,flow and not token),
-                                 (self.catalog_btn,token),(self.prepare_btn,token and self.data is not None and bool(self.primary)),
-                               (self.publish_btn,token and self.release is not None),
-                               (self.logout_btn,token or flow)):
-            button.state(["!disabled"] if enabled and not self.busy else ["disabled"])
+            if not (Path(source) / "description.lua").is_file():
+                raise ValueError("Select one livery folder that contains description.lua.")
+            Path(output).mkdir(parents=True, exist_ok=True)
+            return prepare(data, ident, target, package, version, source, output, notes,
+                           single_livery=True, display_name=name)
 
-    def begin_discord(self):
-        try:
-            self.gate=Gate(os.environ.get("F99TH_AUTH_URL",""))
-        except Exception:
-            self.status.set("Configure the trusted HTTPS development authentication service.")
+        def done(path):
+            self.release = path
+            self.status.setText(f"Prepared {name} {version} in {path}")
+
+        self.task(work, done, "Preparing and validating one livery ZIP…")
+
+    def publish_release(self):
+        if QMessageBox.question(self, "Confirm catalog publication",
+                                f"Publish {self.name.text().strip()} {self.version.text().strip()} "
+                                f"under {self.aircraft.currentText()} in the live catalog?") != QMessageBox.Yes:
             return
-        self.run_task(self.gate.start,self.open_login)
+        service, release, expected = self.service, self.release, self.data
+        self.release = None
 
-    def open_login(self,url):
-        webbrowser.open(url)
-        self.status.set("Complete Discord login in the browser, then select Complete sign-in.")
+        def done(data):
+            self.show_catalog(data)
+            self.status.setText(f"Published livery in catalog revision {data['revision']}.")
 
-    def finish_discord(self):
-        if self.gate:
-            self.run_task(self.gate.finish,lambda _:self.status.set("Discord verified; uploader allowlist checked by server on submission."))
+        self.task(lambda: publish(service, release, expected, self.log), done,
+                  "Uploading ZIP, verifying download, and updating the catalog…")
 
-    def logout_discord(self):
-        gate=self.gate
-        self.gate=None
-        self.data=None
-        self.release=None
-        self.sync_auth()
-        if gate:
-            def revoke():
-                try:
-                    gate.logout()
-                    return "Signed out"
-                except Exception:
-                    return "Signed out locally; server revocation unconfirmed"
-            self.run_task(revoke,self.status.set)
+    def closeEvent(self, event):
+        if self.worker:
+            event.ignore()
+        else:
+            event.accept()
 
-    def submit_release(self):
-        if not self.release or not self.gate or not self.gate.token:
-            return
-        release, proposal, package = self.release
-        gate=self.gate
-        if not messagebox.askyesno("Quarantine submission",
-                                   f"Send {proposal['name']} {proposal['version']} for inspection?"):
-            return
-        def work():
-            archive = release / f"{proposal['package_id']}-{proposal['version']}.zip"
-            return submit(gate, archive, proposed=proposal,
-                          expected_sha256=package["sha256"], expected_size=package["size_bytes"])
-        self.run_task(work,self.quarantined)
 
-    def quarantined(self,receipt):
-        self.release=None
-        self.status.set("Quarantined; pending scan. Receipt "+receipt["upload_id"])
-        self.log.info("Quarantined upload %s",receipt["upload_id"])
-        messagebox.showinfo("Quarantine receipt","Package accepted for inspection only. No publication occurred.")
-
-if __name__=="__main__":
-    window = PublisherApp()
-    if sys.argv[1:] == ["--smoke-test"]:
-        window.update()
-        ready = window.winfo_viewable() and window.title() == "F99th Livery Publisher | v0.4.0-dev"
-        window.destroy()
-        sys.exit(0 if ready else 1)
-    window.mainloop()
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet("""
+    QWidget {background:#121b29;color:#e1e9f2;font-family:Segoe UI;font-size:14px;}
+    QLabel#heading {font-size:28px;font-weight:bold;color:#f1f5fa;}
+    QPushButton {background:#25374e;border:1px solid #405773;padding:10px;border-radius:5px;}
+    QPushButton:hover {background:#354e69;}
+    QPushButton:disabled {color:#758397;background:#1b2634;}
+    QPushButton#primary:enabled {background:#235c91;}
+    QLineEdit,QPlainTextEdit,QComboBox {background:#172334;border:1px solid #405773;padding:6px;}
+    QToolTip {background:#24364a;color:#f1f5fa;border:1px solid #405773;padding:5px;}
+    """)
+    window = Publisher()
+    window.show()
+    sys.exit(app.exec())
