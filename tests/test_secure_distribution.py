@@ -150,7 +150,7 @@ class StoreTests(unittest.TestCase):
             r.__enter__=Mock(return_value=r); r.__exit__=Mock(return_value=False)
             r.iter_content.return_value=[body]
             return r
-        env={"F99TH_CATALOG_PUBLIC_KEY":str(self.public)}
+        env={"F99TH_CATALOG_PUBLIC_KEY":str(self.public),"LOCALAPPDATA":str(self.base)}
         with patch.dict(os.environ,env),patch("secure_client.requests.get",return_value=reply(json.dumps(self.store.envelope(self.key.public_key())).encode(),gate.base+"/catalog")) as get:
             self.assertEqual(remote_catalog(gate)["revision"],1)
             self.assertFalse(get.call_args.kwargs["allow_redirects"])

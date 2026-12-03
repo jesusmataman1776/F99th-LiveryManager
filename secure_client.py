@@ -3,8 +3,11 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
+import idna
 import requests
 from discord_gate import AuthorizationError
 from secure_store import MAX_ENVELOPE, public_key, verify_catalog, canonical
@@ -35,6 +38,33 @@ def read_bounded(r,limit):
             raise ValueError("Response exceeds configured limit")
     return bytes(data)
 
+def record_catalog(origin, revision, fingerprint):
+    state = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "F99th" / "LiveryManager"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(state / "catalog-trust.sqlite3")) as db, db:
+        # Serialize read/check/write across Manager processes. The connection context commits
+        # before returning a catalog or rolls back on failure.
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS checkpoints (
+            origin TEXT PRIMARY KEY, revision TEXT NOT NULL, fingerprint TEXT NOT NULL
+        )""")
+        prior = db.execute(
+            "SELECT revision, fingerprint FROM checkpoints WHERE origin = ?", (origin,)
+        ).fetchone()
+        if prior:
+            previous_revision, previous_fingerprint = prior
+            if revision < int(previous_revision):
+                raise ValueError("Catalog rollback")
+            if revision == int(previous_revision):
+                if fingerprint != previous_fingerprint:
+                    raise ValueError("Catalog revision reused")
+                return
+        db.execute("""INSERT INTO checkpoints VALUES (?, ?, ?)
+            ON CONFLICT(origin) DO UPDATE SET
+                revision = excluded.revision, fingerprint = excluded.fingerprint
+        """, (origin, str(revision), fingerprint))
+
+
 def remote_catalog(gate):
     configured=os.environ.get("F99TH_CATALOG_PUBLIC_KEY")
     if not configured:
@@ -47,6 +77,13 @@ def remote_catalog(gate):
     fingerprint=hashlib.sha256(canonical(catalog)).hexdigest()
     if getattr(gate,"catalog_fingerprint",None) and revision==catalog["revision"] and gate.catalog_fingerprint!=fingerprint:
         raise ValueError("Catalog revision reused")
+    origin = urlsplit(gate.base)
+    # Use the same checkpoint for aliases that differ only by DNS case or the default port.
+    hostname = origin.hostname.lower().rstrip(".")
+    if not hostname.isascii():
+        hostname = idna.encode(hostname, uts46=True).decode("ascii")
+    record_catalog(f"{hostname}:{origin.port if origin.port is not None else 443}",
+                   catalog["revision"], fingerprint)
     gate.catalog_revision=catalog["revision"]
     gate.catalog_fingerprint=fingerprint
     return catalog
