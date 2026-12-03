@@ -20,7 +20,7 @@ def digest(path):
         for b in iter(lambda:f.read(1024*1024),b""): h.update(b)
     return h.hexdigest()
 
-def prepare(catalog, aircraft_id, target, package_id, revision, source, output, notes, preview_paths=None):
+def prepare(catalog, aircraft_id, target, package_id, revision, source, output, notes, preview_paths=None, *, single_livery=False, display_name=None):
     if not re.fullmatch(r"[A-Za-z0-9_-]+",package_id): raise ValueError("Invalid package ID")
     version(revision)
     component(target)
@@ -39,7 +39,7 @@ def prepare(catalog, aircraft_id, target, package_id, revision, source, output, 
     if not source.is_dir() or linked(source): raise ValueError("Select an existing livery directory")
     if not output.is_dir() or linked(output): raise ValueError("Select an existing output directory")
     if output.resolve().is_relative_to(source.resolve()): raise ValueError("Output must be outside source")
-    if preview_paths is not None and not (source/"description.lua").is_file():
+    if (single_livery or preview_paths is not None) and not (source/"description.lua").is_file():
         raise ValueError("Select one livery folder containing description.lua")
     previews=creator_previews(preview_paths) if preview_paths is not None else []
     roots=[source] if (source/"description.lua").is_file() else sorted(source.iterdir())
@@ -79,6 +79,8 @@ def prepare(catalog, aircraft_id, target, package_id, revision, source, output, 
                   "base_revision":catalog["revision"],"package":{"package_id":package_id,
                   "version":revision,"file_id":"","sha256":digest(archive),
                   "size_bytes":archive.stat().st_size,"install_target":target,"release_notes":notes}}
+        if display_name:
+            metadata["package"]["name"] = display_name
         (release/"release-draft.json").write_text(json.dumps(metadata,indent=2),encoding="utf-8")
         return release
     except Exception:
