@@ -1,4 +1,5 @@
 """Package installer: manual, per-package transactions; Windows client."""
+import argparse
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ import stat
 import subprocess
 import tempfile
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -114,6 +116,168 @@ def remove_previews(stage):
             raise ValueError("Invalid preview directory")
 
 
+
+def plain_path(path, directory=False):
+    if (path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+            or not (path.is_dir() if directory else path.is_file())):
+        raise ValueError("Unsafe transaction path: " + str(path))
+    return path
+
+
+@contextmanager
+def transaction_guard(meta):
+    guard = meta / "transaction.guard"
+    if guard.exists() or guard.is_symlink():
+        plain_path(guard)
+    with guard.open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("Another installation or recovery is active") from exc
+        # The OS releases this guard on close, including after process termination.
+        yield
+
+
+def sync_directory(directory):
+    if os.name != "nt":
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def write_evidence(path, data):
+    with path.open("xb") as out:
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+    sync_directory(path.parent)
+
+
+def move_directory(source, destination):
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Transaction destination already exists: " + str(destination))
+    source.rename(destination)
+    sync_directory(source.parent)
+    sync_directory(destination.parent)
+
+
+def identify_directory(path):
+    info = plain_path(path, directory=True).stat()
+    if not info.st_ino:
+        raise ValueError("Filesystem cannot identify transaction directories")
+    return [info.st_dev, info.st_ino]
+
+
+def digest_record(path):
+    if not path.exists() and not path.is_symlink():
+        return None
+    return hashlib.sha256(plain_path(path).read_bytes()).hexdigest()
+
+
+def matching_directory(path, identity):
+    return (path.exists() or path.is_symlink()) and identify_directory(path) == identity
+
+
+def paths_by_name(directory):
+    entries = {}
+    for entry in directory.iterdir():
+        name = entry.name.casefold()
+        if name in entries:
+            raise ValueError("Case collision: " + str(directory))
+        entries[name] = entry
+    return entries
+
+
+def check_transaction_items(entries):
+    if not isinstance(entries, dict):
+        raise ValueError("Invalid recovery journal")
+    for name, item in entries.items():
+        component(name)
+        if (not isinstance(item, list) or len(item) != 2
+                or any(type(value) is not int or value < 0 for value in item)):
+            raise ValueError("Invalid recovery journal")
+    if len({name.casefold() for name in entries}) != len(entries):
+        raise ValueError("Case collision in recovery journal")
+
+
+def recover_transaction(profile, lock):
+    journal = plain_path(lock / "transaction.json")
+    evidence = json.loads(journal.read_text(encoding="utf-8"))
+    if evidence.get("schema") != 1 or not re.fullmatch(r"transaction-[a-z0-9_]+", evidence["work"]):
+        raise ValueError("Invalid recovery journal")
+    meta = lock.parent
+    work = plain_path(meta / evidence["work"], directory=True)
+    stage = plain_path(work / "stage", directory=True)
+    backup = plain_path(work / "backup", directory=True)
+    liveries = plain_path(profile / "Liveries", directory=True)
+    dest = plain_path(liveries / component(evidence["target"]), directory=True)
+    before, after = evidence["before"], evidence["after"]
+    check_transaction_items(before)
+    check_transaction_items(after)
+    live = paths_by_name(dest)
+    staged = paths_by_name(stage)
+    backups = paths_by_name(backup)
+    record_digest = digest_record(meta / "installed.json")
+    staged_digest = digest_record(work / "installed.json")
+    committed = staged_digest is None and record_digest == evidence["record_after"]
+    if not committed and (record_digest != evidence["record_before"] or staged_digest != evidence["record_after"]):
+        raise RuntimeError("Install records changed; preserve transaction for manual review")
+
+    # Validate the complete plan before moving anything. Moving an interrupted placement
+    # back to its original staging path makes the rollback itself restartable.
+    return_to_stage = []
+    restore_backups = []
+    for name, identity in after.items():
+        local = live.get(name.casefold())
+        cached = staged.get(name.casefold())
+        if local and matching_directory(local, identity) and not cached:
+            if not committed:
+                return_to_stage.append((local, stage / name))
+                del live[name.casefold()]
+        elif committed or not cached or not matching_directory(cached, identity):
+            raise RuntimeError("Staged livery changed; preserve transaction for manual review")
+    for name, identity in before.items():
+        local = live.get(name.casefold())
+        saved = backups.get(name.casefold())
+        if saved and matching_directory(saved, identity):
+            if not committed and not local:
+                restore_backups.append((saved, dest / name))
+            elif not committed:
+                raise RuntimeError("Live livery changed; preserve transaction for manual review")
+        elif committed or saved or not local or not matching_directory(local, identity):
+            raise RuntimeError("Backup livery changed; preserve transaction for manual review")
+    before_names = {name.casefold() for name in before}
+    if not committed and any(name.casefold() in live and name.casefold() not in before_names for name in after):
+        raise RuntimeError("Live livery changed; preserve transaction for manual review")
+
+    check_dcs()
+    for source, destination in return_to_stage + restore_backups:
+        move_directory(source, destination)
+    move_directory(lock, work / "resolved")
+    state = "Confirmed committed install" if committed else "Restored previous install"
+    return state + "; retained evidence: " + str(work)
+
+
+def recover(profile, *, confirm=False):
+    """Explicit offline recovery. Preserve changed or unrecognized transaction state."""
+    if not confirm:
+        raise ValueError("Recovery requires explicit confirmation")
+    profile = plain_path(Path(profile), directory=True)
+    check_dcs()
+    meta = plain_path(profile / ".f99th-livery-manager", directory=True)
+    with transaction_guard(meta):
+        lock = plain_path(meta / "install.lock", directory=True)
+        return recover_transaction(profile, lock)
+
+
 def install(a,p,profile,fetch=download,*,exclude_previews=False):
     target=validate_package(a,p)
     profile=Path(profile)
@@ -123,13 +287,20 @@ def install(a,p,profile,fetch=download,*,exclude_previews=False):
         safe_dir(path)
     dest=profile/"Liveries"/target
     meta=profile/".f99th-livery-manager"
+    with transaction_guard(meta):
+        return install_transaction(a, p, profile, fetch, dest, meta, target, exclude_previews)
+
+
+def install_transaction(a, p, profile, fetch, dest, meta, target, exclude_previews):
     lock=meta/"install.lock"
     try: lock.mkdir()
     except FileExistsError: raise RuntimeError("Another installation is active or recovery is required")
-    preserve_lock=False
+    sync_directory(meta)
+    journal = lock / "transaction.json"
     try:
         record=meta/"installed.json"
-        db=json.loads(record.read_text(encoding="utf-8")) if record.exists() else {}
+        prior_digest = digest_record(record)
+        db=json.loads(record.read_text(encoding="utf-8")) if prior_digest is not None else {}
         key=a["aircraft_id"]+"/"+p["package_id"]
         old=db.get(key)
         if old:
@@ -141,7 +312,6 @@ def install(a,p,profile,fetch=download,*,exclude_previews=False):
         work=Path(tempfile.mkdtemp(prefix="transaction-",dir=meta))
         stage=work/"stage"; stage.mkdir()
         backup=work/"backup"; backup.mkdir()
-        moved=[]; placed=[]
         try:
             archive=work/"package.zip"
             fetch(p,archive)
@@ -156,37 +326,54 @@ def install(a,p,profile,fetch=download,*,exclude_previews=False):
                 if any(not (stage / name / "description.lua").is_file() for name in names):
                     raise ValueError("Reserved preview folder cannot be a livery")
             owned={component(n).casefold():n for n in old["folders"]} if old else {}
-            existing={x.name.casefold():x for x in dest.iterdir()}
+            existing=paths_by_name(dest)
             for n in names:
                 for other_key,other in db.items():
                     if other_key!=key and other["target"].casefold()==target.casefold() and n.casefold() in {x.casefold() for x in other["folders"]}: raise ValueError("Other package owns "+n)
                 if n.casefold() in existing and n.casefold() not in owned: raise ValueError("Personal/unmanaged livery collision: "+n)
-            check_dcs()
-            for n in owned:
-                if n in existing:
-                    src=existing[n]
-                    if src.is_symlink() or (hasattr(src,"is_junction") and src.is_junction()) or not src.is_dir(): raise ValueError("Unsafe managed directory")
-                    dst=backup/src.name
-                    src.rename(dst); moved.append((src,dst))
-            for n in names:
-                dst=dest/n
-                (stage/n).rename(dst); placed.append(dst)
+            original = [existing[name] for name in owned if name in existing]
+            before = {path.name: identify_directory(path) for path in original}
+            after = {name: identify_directory(stage / name) for name in names}
             db[key]={"version":p["version"],"sha256":p["sha256"].lower(),"target":target,"folders":names}
             temp=work/"installed.json"
-            temp.write_text(json.dumps(db,indent=2),encoding="utf-8")
+            contents = json.dumps(db, indent=2).encode("utf-8")
+            write_evidence(temp, contents)
+            sync_directory(meta)
+            evidence = {"schema": 1, "work": work.name, "target": target,
+                        "before": before, "after": after, "record_before": prior_digest,
+                        "record_after": hashlib.sha256(contents).hexdigest()}
+            write_evidence(journal, json.dumps(evidence).encode("utf-8"))
+            check_dcs()
+            for source in original:
+                move_directory(source, backup / source.name)
+            for name in names:
+                move_directory(stage / name, dest / name)
             os.replace(temp,record)
+            sync_directory(meta)
+            sync_directory(work)
         except Exception:
-            try:
-                for dst in reversed(placed): shutil.rmtree(dst)
-                for src,bak in reversed(moved): bak.rename(src)
-            except Exception:
-                preserve_lock=True
-                raise RuntimeError("Rollback failed; preserve transaction for manual recovery: "+str(work))
-            shutil.rmtree(work,ignore_errors=True)
+            if journal.exists():
+                try:
+                    recover_transaction(profile, lock)
+                except Exception as exc:
+                    raise RuntimeError("Rollback failed; preserve transaction for manual recovery: " + str(work)) from exc
+            else:
+                shutil.rmtree(work, ignore_errors=True)
             raise
         # Keep backup for administrator recovery; remove download and empty staging.
+        move_directory(lock, work / "completed")
         archive.unlink(missing_ok=True)
         shutil.rmtree(stage,ignore_errors=True)
         return "Installed "+p["version"]+"; backup: "+str(backup)
     finally:
-        if not preserve_lock: lock.rmdir()
+        if lock.exists() and not journal.exists():
+            lock.rmdir()
+            sync_directory(meta)
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description="Recover an interrupted Manager installation")
+    cli.add_argument("profile", help="Path to an offline DCS Saved Games profile")
+    cli.add_argument("--confirm", required=True, action="store_true", help="Confirm offline recovery")
+    args = cli.parse_args()
+    print(recover(args.profile, confirm=args.confirm))

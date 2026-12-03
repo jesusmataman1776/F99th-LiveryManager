@@ -1,12 +1,14 @@
 import hashlib
+import json
 import shutil
+import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from installer import install, extract, check_dcs
+from installer import install, extract, check_dcs, recover, move_directory, transaction_guard
 from unittest.mock import patch
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, run
 
 class InstallerTests(unittest.TestCase):
     def setUp(self):
@@ -71,6 +73,107 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             extract(self.archive,stage)
         self.assertFalse((self.root/"escape.txt").exists())
+
+    def interrupted_update(self, *, move_after=2):
+        install(self.aircraft, self.pack(), self.profile, self.fetch)
+        package = self.pack("1.1.0", "updated")
+        moves = 0
+
+        def interrupt(source, destination):
+            nonlocal moves
+            move_directory(source, destination)
+            moves += 1
+            if moves == move_after:
+                raise KeyboardInterrupt
+
+        with patch("installer.move_directory", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            install(self.aircraft, package, self.profile, self.fetch)
+        return package
+
+    def test_recovers_interrupted_update_without_touching_personal_livery(self):
+        package = self.interrupted_update()
+        personal = self.target / "Personal"
+        personal.mkdir()
+        (personal / "description.lua").write_text("personal")
+        with self.assertRaisesRegex(RuntimeError, "recovery is required"):
+            install(self.aircraft, package, self.profile, self.fetch)
+        with self.assertRaisesRegex(ValueError, "explicit confirmation"):
+            recover(self.profile)
+        self.assertIn("Restored previous install", recover(self.profile, confirm=True))
+        self.assertEqual((self.target / "F99th Test/description.lua").read_text(), "original")
+        self.assertEqual((personal / "description.lua").read_text(), "personal")
+        self.assertIn("Installed 1.1.0", install(self.aircraft, package, self.profile, self.fetch))
+
+    def test_recovery_resumes_after_interruption_while_rolling_back(self):
+        self.interrupted_update()
+
+        def interrupt(source, destination):
+            move_directory(source, destination)
+            raise KeyboardInterrupt
+
+        with patch("installer.move_directory", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            recover(self.profile, confirm=True)
+        self.assertIn("Restored previous install", recover(self.profile, confirm=True))
+        self.assertEqual((self.target / "F99th Test/description.lua").read_text(), "original")
+
+    def test_recovery_after_abrupt_process_exit(self):
+        install(self.aircraft, self.pack(), self.profile, self.fetch)
+        package = self.pack("1.1.0", "updated")
+        script = """
+import installer
+import json
+import os
+import shutil
+import sys
+from unittest.mock import patch
+
+real_move = installer.move_directory
+
+def interrupt(source, destination):
+    real_move(source, destination)
+    os._exit(23)
+
+def fetch(package, destination):
+    shutil.copyfile(sys.argv[2], destination)
+
+aircraft, package = json.loads(sys.argv[3])
+with patch('installer.move_directory', side_effect=interrupt), patch('installer.check_dcs'):
+    installer.install(aircraft, package, sys.argv[1], fetch)
+"""
+        outcome = run([sys.executable, "-c", script, str(self.profile), str(self.archive),
+                       json.dumps([self.aircraft, package])], capture_output=True, text=True, timeout=20)
+        self.assertEqual(outcome.returncode, 23, outcome.stderr)
+        self.assertIn("Restored previous install", recover(self.profile, confirm=True))
+        self.assertEqual((self.target / "F99th Test/description.lua").read_text(), "original")
+
+    def test_committed_record_and_livery_survive_interrupted_cleanup(self):
+        install(self.aircraft, self.pack(), self.profile, self.fetch)
+        package = self.pack("1.1.0", "updated")
+
+        def interrupt(source, destination):
+            if source.name == "install.lock":
+                raise KeyboardInterrupt
+            move_directory(source, destination)
+
+        with patch("installer.move_directory", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            install(self.aircraft, package, self.profile, self.fetch)
+        self.assertIn("Confirmed committed install", recover(self.profile, confirm=True))
+        self.assertEqual((self.target / "F99th Test/description.lua").read_text(), "updated")
+        self.assertEqual(install(self.aircraft, package, self.profile, self.fetch), "Already current")
+
+    def test_changed_destination_blocks_recovery_and_preserves_files(self):
+        self.interrupted_update(move_after=1)
+        changed = self.target / "F99th Test"
+        changed.mkdir()
+        (changed / "description.lua").write_text("personal replacement")
+        with self.assertRaisesRegex(RuntimeError, "Live livery changed"):
+            recover(self.profile, confirm=True)
+        self.assertEqual((changed / "description.lua").read_text(), "personal replacement")
+        meta = self.profile / ".f99th-livery-manager"
+        self.assertTrue((meta / "install.lock" / "transaction.json").is_file())
+        with transaction_guard(meta):
+            with self.assertRaisesRegex(RuntimeError, "Another installation"):
+                recover(self.profile, confirm=True)
 
 if __name__=="__main__":
     unittest.main()
