@@ -5,7 +5,7 @@ from pathlib import Path
 from PySide6.QtCore import QSize, QThread, QTimer, Signal, Qt
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QApplication,QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,
-    QTableWidget,QTableWidgetItem,QHeaderView,QCheckBox,QFileDialog,QMessageBox,QDialog,QComboBox,QScrollArea)
+    QTreeWidget,QTreeWidgetItem,QHeaderView,QFileDialog,QMessageBox,QDialog,QComboBox,QScrollArea)
 from app import STATE, remote_catalog
 from installer import install, check_dcs
 from updater import plan, logger
@@ -15,6 +15,10 @@ CATALOG_REFRESH_MS = 5 * 60 * 1000
 
 def eligible_jobs(catalog, profile, selected):
     return [job for job in plan(catalog, profile, selected) if job[2] in ACTIONABLE]
+
+def package_key(aircraft, package):
+    return f"{aircraft['aircraft_id']}/{package['package_id']}"
+
 
 def job_signature(jobs):
     return sorted((a["aircraft_id"], p["package_id"], p["version"],
@@ -137,11 +141,13 @@ class Manager(QWidget):
         self.status=QLabel("Refresh catalog to view available liveries.")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
-        self.table=QTableWidget(0,4)
-        self.table.setHorizontalHeaderLabels(["SELECT","AIRCRAFT","INSTALLED / AVAILABLE","STATUS"])
-        self.table.horizontalHeader().setSectionResizeMode(1,QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.Stretch)
-        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table=QTreeWidget()
+        self.table.setHeaderLabels(["AIRCRAFT / LIVERY","INSTALL","INSTALLED / AVAILABLE","STATUS"])
+        self.table.header().setSectionResizeMode(0,QHeaderView.Stretch)
+        self.table.header().setSectionResizeMode(1,QHeaderView.ResizeToContents)
+        self.table.header().setSectionResizeMode(2,QHeaderView.ResizeToContents)
+        self.table.header().setSectionResizeMode(3,QHeaderView.ResizeToContents)
+        self.table.itemChanged.connect(self.sync)
         root.addWidget(self.table)
         self.profile_label=QLabel(self.profile or "No DCS profile selected")
         root.addWidget(self.profile_label)
@@ -165,16 +171,16 @@ class Manager(QWidget):
         self.catalog_timer.timeout.connect(self.poll_catalog)
         self.refresh.setToolTip("Load the current F99th catalog from Google Drive.")
         self.choose.setToolTip("Select your DCS Saved Games profile.")
-        self.save.setToolTip("Remember the profile and aircraft selections.")
+        self.save.setToolTip("Remember the profile and individual livery selections.")
         self.gallery.setToolTip("Browse released liveries and select one ZIP to install.")
-        self.apply.setToolTip("Review new, updated, or damaged liveries for selected aircraft.")
+        self.apply.setToolTip("Review only the checked liveries that need installation, an update, or repair.")
         self.apply_all.setToolTip("Review all available livery installs, updates, and repairs.")
         self.catalog_timer.start()
         self.sync()
     def sync(self):
         busy=self.worker is not None
         for w in self.controls: w.setEnabled(not busy)
-        selected = any(key in self.eligible and box.isChecked() for key,box in self.rows.items())
+        selected = any(key in self.eligible and box.checkState(1) == Qt.Checked for key,box in self.rows.items())
         can_install = not busy and self.catalog is not None and bool(self.profile)
         self.apply.setEnabled(can_install and selected)
         self.apply_all.setEnabled(can_install and bool(self.eligible))
@@ -202,8 +208,8 @@ class Manager(QWidget):
         self.log.warning("Operation failed: %s", exc)
 
     def selections(self):
-        self.saved.update(k for k,v in self.rows.items() if v.isChecked())
-        self.saved.difference_update(k for k,v in self.rows.items() if not v.isChecked())
+        self.saved.update(k for k,v in self.rows.items() if v.checkState(1) == Qt.Checked)
+        self.saved.difference_update(k for k,v in self.rows.items() if v.checkState(1) != Qt.Checked)
         return set(self.saved)
     def poll_catalog(self):
         modal = QApplication.activeModalWidget()
@@ -224,31 +230,49 @@ class Manager(QWidget):
         self.catalog=data
         self.rows={}
         self.eligible=set()
-        aircraft=[a for a in data["aircraft"] if a["visible"]]
-        self.table.setRowCount(len(aircraft))
-        for i,a in enumerate(aircraft):
-            key=a["aircraft_id"]
-            check=QCheckBox()
-            check.setToolTip(f"Include {a['name']} liveries in Install / update selected.")
-            check.setChecked(key in self.saved)
-            self.rows[key]=check
-            check.stateChanged.connect(self.sync)
-            self.table.setCellWidget(i,0,check)
-            self.table.setItem(i,1,QTableWidgetItem(a["name"]))
-            versions="—"
-            status="Not released"
-            if a["enabled"] and a["targets_verified"] and a["packages"]:
-                status="Available"
+        expanded = {
+            self.table.topLevelItem(i).data(0, Qt.UserRole): self.table.topLevelItem(i).isExpanded()
+            for i in range(self.table.topLevelItemCount())
+        }
+        previous = self.table.blockSignals(True)
+        try:
+            self.table.clear()
+            for aircraft in (a for a in data["aircraft"] if a["visible"]):
+                ident = aircraft["aircraft_id"]
+                parent = QTreeWidgetItem(self.table, [aircraft["name"]])
+                parent.setData(0, Qt.UserRole, ident)
+                parent.setToolTip(0, "Expand or collapse this aircraft's liveries.")
+                packages = aircraft["packages"]
+                if not (aircraft["enabled"] and aircraft["targets_verified"] and packages):
+                    parent.setText(3, "Not released")
+                    continue
+                entries = {}
+                plan_error = False
                 if self.profile:
                     try:
-                        entries=plan(data,self.profile,{key})
-                        if any(job[2] in ACTIONABLE for job in entries):
-                            self.eligible.add(key)
-                        versions="; ".join(f"{old or '—'} → {p['version']}" for _,p,_,old in entries)
-                        status="; ".join(s for _,_,s,_ in entries)
-                    except Exception: status="Configuration error"
-            self.table.setItem(i,2,QTableWidgetItem(versions))
-            self.table.setItem(i,3,QTableWidgetItem(status))
+                        entries = {package_key(a, p): (status, old)
+                                   for a, p, status, old in plan(data, self.profile, {ident})}
+                    except (OSError, ValueError, KeyError, TypeError):
+                        plan_error = True
+                inherit_selection = ident in self.saved
+                for package in packages:
+                    key = package_key(aircraft, package)
+                    status, old = entries.get(key, ("Configuration error" if plan_error else "Available", None))
+                    name = package.get("name") or package["package_id"]
+                    row = QTreeWidgetItem(parent, [name, "", f"{old or '—'} → {package['version']}", status])
+                    row.setFlags(row.flags() | Qt.ItemIsUserCheckable)
+                    row.setCheckState(1, Qt.Checked if key in self.saved or inherit_selection else Qt.Unchecked)
+                    row.setToolTip(0, package.get("description") or package.get("release_notes") or name)
+                    row.setToolTip(1, f"Select only {name} for Install / update selected.")
+                    self.rows[key] = row
+                    if status in ACTIONABLE:
+                        self.eligible.add(key)
+                if inherit_selection:
+                    self.saved.discard(ident)
+                    self.saved.update(package_key(aircraft, package) for package in packages)
+                parent.setExpanded(expanded.get(ident, True))
+        finally:
+            self.table.blockSignals(previous)
         self.status.setText(f"Catalog  |  Manifest revision {data['revision']}")
         self.sync()
     def choose_profile(self):
@@ -321,18 +345,21 @@ class Manager(QWidget):
     def apply_updates(self,package_choice=None,*,install_all=False):
         if not self.catalog or not self.profile or self.worker is not None: return
         self.selections()
-        selected={key for key,box in self.rows.items() if box.isChecked() and key in self.eligible}
-        if package_choice is not None: selected={package_choice[0]}
+        selected={key for key,box in self.rows.items() if box.checkState(1) == Qt.Checked and key in self.eligible}
+        if package_choice is not None: selected={"/".join(package_choice)}
         elif install_all: selected=set(self.eligible)
         profile=self.profile
         if not selected: return
+        aircraft_ids = {key.split("/", 1)[0] for key in selected}
+        def selected_jobs(catalog):
+            return [job for job in eligible_jobs(catalog, profile, aircraft_ids)
+                    if package_key(job[0], job[1]) in selected]
+
         if not (Path(profile)/"Config").is_dir():
             self.status.setText("Invalid DCS profile; select a valid profile.")
             return
         try:
-            confirmed=eligible_jobs(self.catalog,profile,selected)
-            if package_choice is not None:
-                confirmed=[j for j in confirmed if (j[0]["aircraft_id"],j[1]["package_id"])==package_choice]
+            confirmed=selected_jobs(self.catalog)
             signature=job_signature(confirmed)
         except (ValueError, OSError, KeyError, TypeError):
             self.status.setText("Installation plan invalid; refresh catalog and check profile.")
@@ -340,16 +367,14 @@ class Manager(QWidget):
         if not confirmed:
             self.render(self.catalog)
             return
-        summary="\n".join(f"{a['name']} / {p['package_id']} {p['version']} ({status})" for a,p,status,_ in confirmed)
+        summary="\n".join(f"{a['name']} / {p.get('name') or p['package_id']} {p['version']} ({status})" for a,p,status,_ in confirmed)
         if QMessageBox.question(self,"Confirm installation",
             f"Install {len(confirmed)} package(s) into {profile}?\n\n"+summary)!=QMessageBox.Yes: return
         def work():
 
             check_dcs()
             data=remote_catalog()
-            jobs=eligible_jobs(data,profile,selected)
-            if package_choice is not None:
-                jobs=[j for j in jobs if (j[0]["aircraft_id"],j[1]["package_id"])==package_choice]
+            jobs=selected_jobs(data)
             if job_signature(jobs)!=signature:
                 raise RuntimeError("Installation plan changed; refresh catalog and confirm again.")
             results=[]
@@ -377,7 +402,7 @@ if __name__=="__main__":
     QPushButton:hover {background:#354e69;}
     QPushButton:disabled {color:#758397;background:#1b2634;}
     QPushButton#primary:enabled {background:#235c91;}
-    QTableWidget {background:#172334;gridline-color:#304257;selection-background-color:#29445f;}
+    QTreeWidget {background:#172334;gridline-color:#304257;selection-background-color:#29445f;}
     QToolTip {background:#24364a;color:#f1f5fa;border:1px solid #405773;padding:5px;}
     QHeaderView::section {background:#24364a;color:#c4d3e5;padding:9px;border:0;}
     """)
