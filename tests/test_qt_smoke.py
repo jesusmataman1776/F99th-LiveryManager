@@ -169,3 +169,18 @@ class QtSmokeTests(unittest.TestCase):
         with patch.object(w, "task") as task:
             w.refresh_catalog()
         task.assert_not_called()
+
+    def test_gallery_direct_install_only_selected_package(self):
+        w=self.ready()
+        data=self.catalog()
+        a=data["aircraft"][0]
+        a["packages"].append(dict(a["packages"][0],package_id="second"))
+        w.render(data)
+        with patch.object(QMessageBox,"question",return_value=QMessageBox.Yes),patch.object(
+            qt_app,"check_dcs"
+        ),patch.object(qt_app,"remote_catalog",return_value=data),patch.object(
+            qt_app,"install",return_value="Installed fixture"
+        ) as install,patch.object(w,"task",side_effect=lambda fn,done:done(fn())):
+            w.apply_updates(("hornet","second"))
+        install.assert_called_once()
+        self.assertEqual(install.call_args.args[1]["package_id"],"second")

@@ -1,3 +1,5 @@
 Flask>=3.1,<4
 requests>=2.32,<3
 waitress>=3.0,<4
+cryptography>=44,<52
+Pillow>=11,<14

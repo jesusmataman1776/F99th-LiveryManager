@@ -139,6 +139,12 @@ def install(a,p,profile,fetch=download):
                 for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
             if archive.stat().st_size!=p["size_bytes"] or h.hexdigest()!=p["sha256"].lower(): raise ValueError("Package verification failed")
             names=extract(archive,stage)
+            if "previews" in p:
+                for n in names:
+                    reserved=stage/n/"F99th-Previews"
+                    if reserved.exists():
+                        if not reserved.is_dir() or reserved.is_symlink(): raise ValueError("Invalid preview directory")
+                        shutil.rmtree(reserved)
             owned={component(n).casefold():n for n in old["folders"]} if old else {}
             existing={x.name.casefold():x for x in dest.iterdir()}
             for n in names:

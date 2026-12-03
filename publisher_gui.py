@@ -8,7 +8,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from publisher import prepare
-from publisher_drive import connect, catalog
+from secure_client import remote_catalog
 from discord_gate import Gate
 from publisher_upload import submit
 from updater import logger
@@ -17,9 +17,9 @@ class PublisherApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("F99th Livery Publisher | v0.4.0-dev")
-        self.geometry("850x620")
+        self.geometry("850x700")
         self.minsize(700,550)
-        self.service=None
+        self.previews=()
         self.data=None
         self.release=None
         self.gate=None
@@ -39,7 +39,7 @@ class PublisherApp(tk.Tk):
             return w
         self.auth=tk.StringVar(value="Not connected")
         ttk.Label(body,textvariable=self.auth).grid(row=0,column=0,columnspan=2,sticky="w")
-        button(0,"Connect Google Drive",self.connect_drive)
+        self.catalog_btn=button(0,"Load signed catalog",self.load_catalog)
         self.aircraft=tk.StringVar()
         self.target=tk.StringVar()
         self.package=tk.StringVar()
@@ -60,12 +60,15 @@ class PublisherApp(tk.Tk):
             self.controls.append(w)
         button(5,"Browse",lambda:self.browse(self.source))
         button(6,"Browse",lambda:self.browse(self.output))
-        self.prepare_btn=button(8,"Prepare ZIP",self.prepare_release,1)
+        self.preview_status=tk.StringVar(value="Select primary screenshot first, then up to four more.")
+        ttk.Label(body,textvariable=self.preview_status,wraplength=540).grid(row=8,column=0,columnspan=2,sticky="w")
+        button(8,"Select screenshots",self.choose_previews)
+        self.prepare_btn=button(12,"Prepare individual livery",self.prepare_release,1)
         self.login_btn=button(9,"Discord sign-in",self.begin_discord,0)
         self.finish_btn=button(9,"Complete sign-in",self.finish_discord,2)
         self.publish_btn=button(9,"Submit to quarantine",self.submit_release,1)
         self.logout_btn=button(11,"Discord sign-out",self.logout_discord,2)
-        self.status=tk.StringVar(value="Connect using a Google Desktop OAuth client JSON.")
+        self.status=tk.StringVar(value="Sign in with Discord and load the signed catalog.")
         ttk.Label(body,textvariable=self.status,wraplength=760).grid(row=10,column=0,columnspan=3,sticky="w",pady=15)
         self.sync_auth()
         self.protocol("WM_DELETE_WINDOW",self.close)
@@ -96,17 +99,23 @@ class PublisherApp(tk.Tk):
             self.sync_auth()
         except queue.Empty: pass
         self.after(100,self.poll)
-    def connect_drive(self):
-        path=filedialog.askopenfilename(title="Select Desktop OAuth client JSON",filetypes=[("JSON","*.json")])
-        if not path: return
+    def choose_previews(self):
+        paths=filedialog.askopenfilenames(title="Select primary then additional screenshots",filetypes=[("PNG or JPEG","*.png *.jpg *.jpeg")])
+        if not paths: return
+        if len(paths)>5:
+            messagebox.showerror("Too many screenshots","Select one to five images.")
+            return
+        self.previews=tuple(paths)
         self.release=None
-        self.status.set("Authenticate in the browser...")
-        def work():
-            service=connect(path)
-            return service,catalog(service)
-        self.run_task(work,self.connected)
+        self.preview_status.set(f"{len(paths)} selected | Primary: {Path(paths[0]).name}")
+        self.sync_auth()
+    def load_catalog(self):
+        if not self.gate or not self.gate.token: return
+        self.release=None
+        self.status.set("Loading signed catalog...")
+        self.run_task(lambda:remote_catalog(self.gate),self.connected)
     def connected(self,value):
-        self.service,self.data=value
+        self.data=value
         self.auth.set("Connected | manifest revision "+str(self.data["revision"]))
         self.airbox["values"]=[a["aircraft_id"]+" | "+a["name"] for a in self.data["aircraft"]]
         self.aircraft.set("")
@@ -122,14 +131,18 @@ class PublisherApp(tk.Tk):
         self.package.set(a["packages"][0]["package_id"] if len(a["packages"])==1 else "")
         self.status.set("Choose a newer package version." if targets else "Target is not verified; publication blocked.")
     def prepare_release(self):
-        if not self.data: return
+        if not self.data or not self.gate or not self.gate.token: return
+        if not self.previews:
+            messagebox.showerror("Screenshot required","Select at least one screenshot.")
+            return
         if not all(v.get().strip() for v in (self.aircraft,self.target,self.package,self.ver,self.source,self.output)):
             messagebox.showerror("Missing fields","Complete aircraft, target, package, version and directory fields.")
             return
         args=(self.data,self.aircraft.get().split(" | ")[0],self.target.get(),self.package.get(),self.ver.get(),self.source.get(),self.output.get(),self.notes.get())
         self.release=None
         self.status.set("Preparing and checking archive...")
-        self.run_task(lambda:prepare(*args),self.prepared)
+        previews=self.previews
+        self.run_task(lambda:prepare(*args,preview_paths=previews),self.prepared)
     def prepared(self,path):
         self.release=path
         self.status.set("Prepared: "+str(path)+" | review release-draft.json before submission.")
@@ -138,6 +151,7 @@ class PublisherApp(tk.Tk):
         token = bool(self.gate and self.gate.token)
         flow = bool(self.gate and self.gate.flow)
         for button,enabled in ((self.login_btn,not token),(self.finish_btn,flow and not token),
+                                 (self.catalog_btn,token),(self.prepare_btn,token and self.data is not None and bool(self.previews)),
                                (self.publish_btn,token and self.release is not None),
                                (self.logout_btn,token or flow)):
             button.state(["!disabled"] if enabled and not self.busy else ["disabled"])
@@ -161,6 +175,8 @@ class PublisherApp(tk.Tk):
     def logout_discord(self):
         gate=self.gate
         self.gate=None
+        self.data=None
+        self.release=None
         self.sync_auth()
         if gate:
             def revoke():
@@ -185,7 +201,10 @@ class PublisherApp(tk.Tk):
             archive=release/f"{package['package_id']}-{package['version']}.zip"
             if archive.stat().st_size!=package["size_bytes"] or digest(archive)!=package["sha256"]:
                 raise ValueError("Prepared archive changed; prepare again")
-            return submit(gate,archive)
+            proposed={"aircraft_id":draft["aircraft_id"],"package_id":package["package_id"],
+                      "version":package["version"],"install_target":package["install_target"],
+                      "name":package["package_id"],"description":package.get("release_notes") or package["package_id"]}
+            return submit(gate,archive,proposed=proposed)
         self.run_task(work,self.quarantined)
 
     def quarantined(self,receipt):

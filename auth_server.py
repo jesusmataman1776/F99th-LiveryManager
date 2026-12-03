@@ -1,5 +1,6 @@
 """Single-process development OAuth broker; deploy behind trusted HTTPS."""
 import hashlib
+import base64
 import json
 from datetime import datetime, timezone
 import logging
@@ -12,9 +13,10 @@ import time
 import threading
 from urllib.parse import urlencode, urlsplit
 import requests
-from flask import Flask, request, jsonify, redirect, abort, g
+from flask import Flask, request, jsonify, redirect, abort, g, send_file
 from auth_policy import GUILD_ID, POLICY, member_allowed
 from quarantine import Quarantine, Rejected, Busy, Limits
+from secure_store import Store, public_key
 
 API = "https://discord.com/api/v10"
 FLOW_TTL = 300
@@ -22,7 +24,7 @@ SESSION_TTL = 3600
 RATE_WINDOW = 60
 GLOBAL_LIMIT = 600
 RATE_LIMITS = {"start": 10, "browser": 20, "oauth_callback": 20,
-               "finish": 30, "check": 60, "logout": 30, "upload": 3}
+               "finish": 30, "check": 60, "logout": 30, "upload": 3, "catalog": 30, "package_download": 12, "preview_download": 60}
 BEARER = re.compile(r"[A-Za-z0-9_-]{32,256}")
 
 def create_app(clock=None):
@@ -40,6 +42,12 @@ def create_app(clock=None):
     if any(not re.fullmatch(r"[0-9]{1,22}",x) for x in uploader_ids):
         raise ValueError("Invalid uploader allowlist")
     quarantine = Quarantine(root) if root else None
+    store_path=os.environ.get("F99TH_APPROVED_STORE")
+    pubkey_path=os.environ.get("F99TH_CATALOG_PUBLIC_KEY")
+    if bool(store_path)!=bool(pubkey_path):
+        raise ValueError("Incomplete secure distribution configuration")
+    store=Store(store_path) if store_path else None
+    catalog_key=public_key(pubkey_path) if pubkey_path else None
     flows, states, sessions = {}, {}, {}
     lock = threading.RLock()
     now = clock or time.monotonic
@@ -214,7 +222,7 @@ def create_app(clock=None):
                     audit("session_revoked", discord_id=s["discord_id"], reason="verification_failed")
             return jsonify(authorized=False,policy=POLICY),403
 
-    def upload_identity(key):
+    def upload_identity(key, require_uploader=True):
         with lock:
             purge()
             session = sessions.get(key)
@@ -231,7 +239,7 @@ def create_app(clock=None):
         with lock:
             if sessions.get(key) is not session or session["expires"]<=now():
                 abort(401)
-            if ident not in uploader_ids:
+            if require_uploader and ident not in uploader_ids:
                 abort(403)
         return session, ident
 
@@ -252,6 +260,26 @@ def create_app(clock=None):
         checksum = request.headers.get("X-Content-SHA256","")
         if not re.fullmatch(r"[0-9a-f]{64}",checksum):
             abort(400)
+        proposed=None
+        encoded=request.headers.get("X-F99th-Proposal")
+        if encoded is not None:
+            try:
+                if len(encoded)>2800: raise ValueError()
+                raw=base64.b64decode(encoded,validate=True)
+                if len(raw)>1800: raise ValueError()
+                proposed=json.loads(raw)
+                if not isinstance(proposed,dict) or set(proposed)!={"aircraft_id","package_id","version","install_target","name","description"}:
+                    raise ValueError()
+                if any(not isinstance(v,str) or not v.strip() or len(v)>500 for v in proposed.values()):
+                    raise ValueError()
+                from installer import component, version
+                for field in ("aircraft_id","package_id"):
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}",proposed[field]): raise ValueError()
+                version(proposed["version"])
+                component(proposed["install_target"])
+                if len(proposed["name"])>120: raise ValueError()
+            except Exception:
+                abort(400)
         try:
             with quarantine.stage(request.stream,length,checksum) as commit:
                 # Recheck Discord after validation; serialize final acceptance with logout.
@@ -259,7 +287,7 @@ def create_app(clock=None):
                 with lock:
                     if current is not session or verified != ident or sessions.get(key) is not session or session["expires"]<=now():
                         abort(401)
-                    receipt = commit(verified)
+                    receipt = commit(verified,proposed)
                     audit("upload_quarantined",discord_id=verified,upload_id=receipt["upload_id"],
                           sha256=receipt["sha256"],size_bytes=receipt["size_bytes"])
             return jsonify(receipt),202
@@ -272,6 +300,53 @@ def create_app(clock=None):
         except OSError:
             audit("upload_storage_failure",discord_id=ident)
             return jsonify(error="quarantine unavailable"),503
+
+    @app.get("/catalog")
+    def catalog():
+        key=bearer_key()
+        upload_identity(key,require_uploader=False)
+        if store is None:
+            abort(503)
+        try:
+            return jsonify(store.envelope(catalog_key))
+        except Exception:
+            abort(503)
+
+    @app.get("/packages/<upload_id>")
+    def package_download(upload_id):
+        key=bearer_key()
+        upload_identity(key,require_uploader=False)
+        if store is None:
+            abort(503)
+        try:
+            f,entry=store.open_package(upload_id,catalog_key)
+        except FileNotFoundError:
+            abort(404)
+        except Exception:
+            abort(503)
+        try:
+            upload_identity(key,require_uploader=False)
+            response=send_file(f,mimetype="application/zip",as_attachment=True,
+                               download_name=upload_id+".zip",conditional=False,etag=False)
+            response.content_length=entry["size_bytes"]
+            return response
+        except Exception:
+            f.close()
+            raise
+
+    @app.get("/previews/<upload_id>/<int:index>/<kind>")
+    def preview_download(upload_id,index,kind):
+        key=bearer_key()
+        upload_identity(key,require_uploader=False)
+        if store is None: abort(503)
+        try:
+            raw=store.preview(upload_id,index,kind,catalog_key)
+        except FileNotFoundError:
+            abort(404)
+        except Exception:
+            abort(503)
+        upload_identity(key,require_uploader=False)
+        return app.response_class(raw,mimetype="image/jpeg")
 
     @app.post("/auth/logout")
     def logout():

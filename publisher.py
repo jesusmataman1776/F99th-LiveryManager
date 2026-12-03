@@ -8,6 +8,8 @@ import zipfile
 from pathlib import Path
 from installer import component, version, extract, MAX_BYTES, MAX_FILES
 from app import parse, LIMIT
+from gallery import FOLDER, creator_previews
+from quarantine import validate_zip, Limits
 
 def linked(p):
     return p.is_symlink() or (hasattr(p,"is_junction") and p.is_junction())
@@ -18,7 +20,7 @@ def digest(path):
         for b in iter(lambda:f.read(1024*1024),b""): h.update(b)
     return h.hexdigest()
 
-def prepare(catalog, aircraft_id, target, package_id, revision, source, output, notes):
+def prepare(catalog, aircraft_id, target, package_id, revision, source, output, notes, preview_paths=None):
     if not re.fullmatch(r"[A-Za-z0-9_-]+",package_id): raise ValueError("Invalid package ID")
     version(revision)
     component(target)
@@ -37,6 +39,9 @@ def prepare(catalog, aircraft_id, target, package_id, revision, source, output, 
     if not source.is_dir() or linked(source): raise ValueError("Select an existing livery directory")
     if not output.is_dir() or linked(output): raise ValueError("Select an existing output directory")
     if output.resolve().is_relative_to(source.resolve()): raise ValueError("Output must be outside source")
+    if preview_paths is not None and not (source/"description.lua").is_file():
+        raise ValueError("Select one livery folder containing description.lua")
+    previews=creator_previews(preview_paths) if preview_paths is not None else []
     roots=[source] if (source/"description.lua").is_file() else sorted(source.iterdir())
     if not roots: raise ValueError("No livery folders")
     names=set(); entries=[]; total=0
@@ -49,6 +54,8 @@ def prepare(catalog, aircraft_id, target, package_id, revision, source, output, 
         for p in root.rglob("*"):
             if linked(p): raise ValueError("Linked files or directories not allowed")
             rel=Path(root.name)/p.relative_to(root)
+            if preview_paths is not None and len(rel.parts)>1 and rel.parts[1].casefold()==FOLDER.casefold():
+                raise ValueError("Reserved preview folder already exists")
             for part in rel.parts: component(part)
             if p.is_dir(): continue
             if not p.is_file(): raise ValueError("Special file")
@@ -61,9 +68,14 @@ def prepare(catalog, aircraft_id, target, package_id, revision, source, output, 
         archive=release/f"{package_id}-{revision}.zip"
         with zipfile.ZipFile(archive,"x",zipfile.ZIP_DEFLATED,compresslevel=6) as z:
             for p,rel in entries: z.write(p,rel)
+            for index,image in enumerate(previews,1):
+                z.writestr(roots[0].name+"/"+FOLDER+f"/{index:02d}.jpg",image,compress_type=zipfile.ZIP_STORED)
         if archive.stat().st_size>MAX_BYTES: raise ValueError("Compressed package too large")
         with tempfile.TemporaryDirectory() as tmp: extract(archive,Path(tmp))
-        metadata={"aircraft_id":aircraft_id,"drive_folder_id":a["drive_folder_id"],
+        if preview_paths is not None:
+            if archive.stat().st_size>Limits().archive: raise ValueError("Archive exceeds quarantine limit")
+            validate_zip(archive,Limits())
+        metadata={"aircraft_id":aircraft_id,"drive_folder_id":a.get("drive_folder_id",""),
                   "base_revision":catalog["revision"],"package":{"package_id":package_id,
                   "version":revision,"file_id":"","sha256":digest(archive),
                   "size_bytes":archive.stat().st_size,"install_target":target,"release_notes":notes}}

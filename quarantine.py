@@ -187,11 +187,13 @@ class Quarantine:
             if not hmac.compare_digest(actual,expected):
                 raise Rejected("checksum_mismatch")
             details = validate_zip(archive,self.limits)
-            def commit(discord_id):
+            def commit(discord_id, proposed=None):
                 upload_id = uuid.uuid4().hex
                 meta = {"upload_id":upload_id,"discord_id":discord_id,"sha256":actual,
                         "size_bytes":size,"status":"quarantined_pending_scan",
                         "received_at":datetime.now(timezone.utc).isoformat(),**details}
+                if proposed is not None:
+                    meta["proposed"]=proposed
                 with (folder/"receipt.json").open("x",encoding="utf-8") as f:
                     json.dump(meta,f,sort_keys=True)
                     f.flush()
