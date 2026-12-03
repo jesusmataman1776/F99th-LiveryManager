@@ -6,7 +6,7 @@ import warnings
 from pathlib import Path
 from PIL import Image, ImageOps
 
-FOLDER="F99th-Previews"
+from installer import PREVIEW_FOLDER as FOLDER
 MAX_INPUT=12*1024**2
 MAX_OUTPUT=4*1024**2
 MAX_PIXELS=24_000_000

@@ -49,6 +49,20 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             install(self.aircraft,p,self.profile,self.fetch)
         self.assertFalse((self.target/"F99th Test").exists())
+    def test_secure_install_excludes_reserved_preview_directories(self):
+        p = self.pack()
+        with zipfile.ZipFile(self.archive, "a") as archive:
+            archive.writestr("F99th Test/f99th-previews/01.jpg", "fixture thumbnail")
+            archive.writestr("F99th Test/nested/F99TH-PREVIEWS/02.jpg", "fixture thumbnail")
+            archive.writestr("F99th Test/nested/paint.dds", "fixture texture")
+        p.update(sha256=hashlib.sha256(self.archive.read_bytes()).hexdigest(),
+                 size_bytes=self.archive.stat().st_size)
+        install(self.aircraft, p, self.profile, self.fetch, exclude_previews=True)
+        livery = self.target / "F99th Test"
+        self.assertFalse((livery / "f99th-previews").exists())
+        self.assertFalse((livery / "nested" / "F99TH-PREVIEWS").exists())
+        self.assertTrue((livery / "nested" / "paint.dds").exists())
+
     def test_traversal(self):
         with zipfile.ZipFile(self.archive,"w") as z:
             z.writestr("../escape.txt","bad")

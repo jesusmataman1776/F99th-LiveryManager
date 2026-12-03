@@ -4,10 +4,10 @@ import sys
 import json
 import webbrowser
 from pathlib import Path
-from PySide6.QtCore import QThread, Signal, Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QSize, QThread, QTimer, Signal, Qt
+from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QApplication,QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,
-    QTableWidget,QTableWidgetItem,QHeaderView,QCheckBox,QFileDialog,QMessageBox,QDialog,QInputDialog,QScrollArea)
+    QTableWidget,QTableWidgetItem,QHeaderView,QCheckBox,QFileDialog,QMessageBox,QDialog,QComboBox,QScrollArea)
 from app import STATE
 from secure_client import remote_catalog, fetch_package, fetch_preview
 from installer import install, check_dcs
@@ -15,6 +15,7 @@ from updater import plan, logger
 from discord_gate import Gate, LoginPending
 
 ACTIONABLE = frozenset(("New", "Update", "Repair"))
+CATALOG_REFRESH_MS = 5 * 60 * 1000
 
 def eligible_jobs(catalog, profile, selected):
     return [job for job in plan(catalog, profile, selected) if job[2] in ACTIONABLE]
@@ -35,6 +36,76 @@ class Worker(QThread):
         try: self.result.emit(self.fn())
         except Exception as exc: self.failed.emit(exc)
 
+class GalleryDialog(QDialog):
+    def __init__(self, parent, entries):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setModal(True)
+        self.setWindowTitle("F99th livery gallery")
+        self.resize(850, 650)
+        layout = QVBoxLayout(self)
+        self.picker = QComboBox()
+        for aircraft, package in entries:
+            self.picker.addItem(
+                f"{aircraft['name']} / {package.get('name', package['package_id'])} "
+                f"({aircraft['aircraft_id']}/{package['package_id']})"
+            )
+        layout.addWidget(QLabel("Released liveries"))
+        layout.addWidget(self.picker)
+        self.details = QLabel()
+        self.details.setTextFormat(Qt.PlainText)
+        self.details.setWordWrap(True)
+        layout.addWidget(self.details)
+        self.photo = QLabel()
+        self.photo.setAlignment(Qt.AlignCenter)
+        scroll = QScrollArea()
+        scroll.setWidget(self.photo)
+        scroll.setWidgetResizable(True)
+        layout.addWidget(scroll, 1)
+        self.thumbnails = QHBoxLayout()
+        layout.addLayout(self.thumbnails)
+        self.install = QPushButton("Install / update this livery")
+        layout.addWidget(self.install)
+        self.package_choice = None
+
+    def loading(self, aircraft, package):
+        self.picker.setEnabled(False)
+        self.install.setEnabled(False)
+        self.package_choice = None
+        self.details.setText(
+            f"{aircraft['name']} / {package.get('name', package['package_id'])} / {package['version']}\n"
+            f"Creator Discord ID: {package.get('creator', 'Unknown')}\n{package.get('description', '')}"
+        )
+        self.photo.setText("Loading screenshots…")
+        while self.thumbnails.count():
+            button = self.thumbnails.takeAt(0).widget()
+            button.hide()
+            button.deleteLater()
+
+    def show_previews(self, aircraft, package, images, install_available):
+        def enlarge(item):
+            pic = QPixmap()
+            if pic.loadFromData(images[item["full"]["sha256"]], "JPEG"):
+                self.photo.setPixmap(pic.scaled(760, 460, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            else:
+                self.photo.setText("Screenshot unavailable")
+
+        for item in package.get("previews", []):
+            button = QPushButton(f"Screenshot {item['index']}")
+            pic = QPixmap()
+            if pic.loadFromData(images[item["thumb"]["sha256"]], "JPEG"):
+                button.setIcon(QIcon(pic))
+                button.setIconSize(QSize(120, 68))
+            button.clicked.connect(lambda checked=False, item=item: enlarge(item))
+            self.thumbnails.addWidget(button)
+        if package.get("previews"):
+            enlarge(package["previews"][0])
+        else:
+            self.photo.setText("No screenshots published")
+        self.package_choice = (aircraft["aircraft_id"], package["package_id"])
+        self.install.setEnabled(install_available)
+
+
 class Manager(QWidget):
     def __init__(self):
         super().__init__()
@@ -48,6 +119,7 @@ class Manager(QWidget):
         self.eligible=set()
         self.gallery_dialog=None
         self.gallery_cache={}
+        self.gallery_cache_file_id=None
         self.worker=None
         self.state=STATE.with_name("preferences-qt-dev.json")
         self.log=logger(STATE.parent/"qt-development.log")
@@ -68,7 +140,7 @@ class Manager(QWidget):
         self.complete=QPushButton("Complete sign-in")
         self.complete.clicked.connect(self.finish_login)
         self.refresh=QPushButton("Refresh catalog")
-        self.refresh.clicked.connect(self.refresh_catalog)
+        self.refresh.clicked.connect(lambda: self.refresh_catalog())
         self.logout=QPushButton("Sign out")
         self.logout.clicked.connect(self.signout)
         for w in (self.login,self.complete,self.refresh,self.logout): bar.addWidget(w)
@@ -92,12 +164,17 @@ class Manager(QWidget):
         self.apply=QPushButton("Install / update selected")
         self.apply.clicked.connect(lambda:self.apply_updates())
         self.apply.setObjectName("primary")
+        self.apply_all=QPushButton("Install / update all")
+        self.apply_all.clicked.connect(lambda:self.apply_updates(install_all=True))
         self.gallery=QPushButton("Livery gallery")
         self.gallery.clicked.connect(self.open_gallery)
-        for w in (self.choose,self.save,self.gallery,self.apply): footer.addWidget(w)
+        for w in (self.choose,self.save,self.gallery,self.apply,self.apply_all): footer.addWidget(w)
         root.addLayout(footer)
-        self.controls=[self.login,self.complete,self.refresh,self.logout,self.choose,self.save,self.gallery,self.apply]
+        self.controls=[self.login,self.complete,self.refresh,self.logout,self.choose,self.save,self.gallery,self.apply,self.apply_all]
         self.authorized=False
+        self.catalog_timer=QTimer(self)
+        self.catalog_timer.setInterval(CATALOG_REFRESH_MS)
+        self.catalog_timer.timeout.connect(self.poll_catalog)
         self.sync()
     def sync(self):
         busy=self.worker is not None
@@ -106,10 +183,14 @@ class Manager(QWidget):
         self.login.setEnabled(not busy and not self.authorized)
         self.refresh.setEnabled(not busy and self.authorized)
         selected = any(key in self.eligible and box.isChecked() for key,box in self.rows.items())
-        self.apply.setEnabled(not busy and self.authorized and self.catalog is not None and bool(self.profile) and selected)
+        can_install = not busy and self.authorized and self.catalog is not None and bool(self.profile)
+        self.apply.setEnabled(can_install and selected)
+        self.apply_all.setEnabled(can_install and bool(self.eligible))
         self.table.setEnabled(not busy and self.authorized)
         self.gallery.setEnabled(not busy and self.authorized and bool(self.catalog)
-            and any(p.get("previews") for a in self.catalog["aircraft"] if a["visible"] and a["enabled"] for p in a["packages"]))
+            and bool(self.gallery_entries()))
+        if self.gallery_dialog:
+            self.gallery_dialog.picker.setEnabled(not busy)
     def task(self,fn,done):
         if self.worker is not None: return
         self.worker=Worker(fn)
@@ -129,7 +210,8 @@ class Manager(QWidget):
             return
         self.authorized=False
         self.catalog=None
-        self.gallery_cache.clear()
+        self.clear_gallery()
+        self.catalog_timer.stop()
         self.table.setRowCount(0)
         self.rows={}
         self.eligible=set()
@@ -151,13 +233,15 @@ class Manager(QWidget):
         if self.gate: self.task(self.gate.finish,self.logged_in)
     def logged_in(self,identity):
         self.authorized=True
+        self.catalog_timer.start()
         self.status.setText("Discord member verified — refresh catalog")
     def reset_auth(self):
         if self.gate: self.gate.clear()
         self.gate=None
         self.authorized=False
         self.catalog=None
-        self.gallery_cache.clear()
+        self.clear_gallery()
+        self.catalog_timer.stop()
         self.rows={}
         self.eligible=set()
         self.table.setRowCount(0)
@@ -183,14 +267,25 @@ class Manager(QWidget):
         self.saved.update(k for k,v in self.rows.items() if v.isChecked())
         self.saved.difference_update(k for k,v in self.rows.items() if not v.isChecked())
         return set(self.saved)
-    def refresh_catalog(self):
+    def poll_catalog(self):
+        modal = QApplication.activeModalWidget()
+        if modal is None or modal is self.gallery_dialog:
+            self.refresh_catalog(only_changes=True)
+
+    def refresh_catalog(self, *, only_changes=False):
         if not self.authorized or not self.gate or self.worker is not None: return
         self.selections()
         def work():
             self.gate.check()
             return remote_catalog(self.gate)
-        self.task(work,self.render)
+        self.task(work, lambda data: self.catalog_refreshed(data, only_changes=only_changes))
+    def catalog_refreshed(self, data, *, only_changes=False):
+        if not only_changes or data != self.catalog:
+            self.selections()
+            self.render(data)
     def render(self,data):
+        if data != self.catalog:
+            self.clear_gallery()
         self.catalog=data
         self.rows={}
         self.eligible=set()
@@ -238,79 +333,85 @@ class Manager(QWidget):
         self.state.parent.mkdir(parents=True,exist_ok=True)
         self.state.write_text(json.dumps({"profile":self.profile,"selected":sorted(self.selections())},indent=2))
         self.status.setText("Preferences saved")
+    def gallery_entries(self):
+        return [(a, p) for a in self.catalog["aircraft"]
+                if a["visible"] and a["enabled"] and a["targets_verified"]
+                for p in a["packages"]]
+
+    def clear_gallery(self):
+        self.gallery_cache.clear()
+        self.gallery_cache_file_id = None
+        if self.gallery_dialog:
+            self.gallery_dialog.reject()
+
     def open_gallery(self):
-        if not self.authorized or not self.gate or not self.catalog or self.worker is not None: return
-        entries=[(a,p) for a in self.catalog["aircraft"] if a["visible"] and a["enabled"] for p in a["packages"] if p.get("previews")]
-        labels=[f"{a['name']} / {p.get('name',p['package_id'])} / {p['version']} / {p['package_id']}" for a,p in entries]
-        if not labels: return
-        selection,ok=QInputDialog.getItem(self,"Livery gallery","Select a released livery",labels,0,False)
-        if not ok: return
-        a,p=entries[labels.index(selection)]
-        def work():
-            self.gate.check()
-            # Cache one gallery in memory, scoped to this verified session.
-            cached=self.gallery_cache
-            data={}
-            for item in p["previews"]:
-                for kind in ("thumb","full"):
-                    digest=item[kind]["sha256"]
-                    data[digest]=cached[digest] if digest in cached else fetch_preview(self.gate,p,item["index"],kind)
-            return data
-        self.task(work,lambda data:self.show_gallery(a,p,data))
+        if not self.authorized or not self.gate or not self.catalog or self.worker is not None:
+            return
+        if self.gallery_dialog:
+            return
+        entries = self.gallery_entries()
+        if not entries:
+            return
+        dialog = GalleryDialog(self, entries)
+        self.gallery_dialog = dialog
+        dialog.finished.connect(lambda _: setattr(self, "gallery_dialog", None))
+        def select(index):
+            if index >= 0:
+                self.load_gallery_selection(dialog, *entries[index])
 
-    def show_gallery(self,a,p,data):
-        self.gallery_cache=data
-        dialog=QDialog(self)
-        self.gallery_dialog=dialog
-        dialog.setWindowTitle("F99th livery gallery")
-        dialog.resize(850,650)
-        layout=QVBoxLayout(dialog)
-        name=QLabel(f"{a['name']} / {p.get('name',p['package_id'])} / {p['version']}")
-        name.setTextFormat(Qt.PlainText)
-        layout.addWidget(name)
-        details=QLabel(f"Creator Discord ID: {p.get('creator','Unknown')}\n{p.get('description','')}")
-        details.setTextFormat(Qt.PlainText)
-        details.setWordWrap(True)
-        layout.addWidget(details)
-        photo=QLabel()
-        photo.setAlignment(Qt.AlignCenter)
-        scroll=QScrollArea(); scroll.setWidget(photo); scroll.setWidgetResizable(True)
-        layout.addWidget(scroll,1)
-        bar=QHBoxLayout()
-        def enlarge(item):
-            pic=QPixmap()
-            if pic.loadFromData(data[item["full"]["sha256"]],"JPEG"):
-                photo.setPixmap(pic.scaled(760,460,Qt.KeepAspectRatio,Qt.SmoothTransformation))
-        for item in p["previews"]:
-            from PySide6.QtGui import QIcon
-            from PySide6.QtCore import QSize
-            btn=QPushButton(str(item["index"]))
-            pic=QPixmap()
-            if pic.loadFromData(data[item["thumb"]["sha256"]],"JPEG"):
-                btn.setIcon(QIcon(pic))
-                btn.setIconSize(QSize(120,68))
-            btn.clicked.connect(lambda checked=False,item=item:enlarge(item))
-            bar.addWidget(btn)
-        layout.addLayout(bar)
-        enlarge(p["previews"][0])
-        install_btn=QPushButton("Install / update this livery")
-        install_btn.setEnabled(bool(self.profile))
-        def selected():
-            if self.worker is not None:
-                return
-            dialog.accept()
-            self.apply_updates((a["aircraft_id"],p["package_id"]))
-        install_btn.clicked.connect(selected)
-        layout.addWidget(install_btn)
-        dialog.setModal(True)
-        dialog.finished.connect(lambda _:setattr(self,"gallery_dialog",None))
+        dialog.picker.currentIndexChanged.connect(select)
+        dialog.install.clicked.connect(lambda: self.install_gallery_selection(dialog))
         dialog.show()
+        self.load_gallery_selection(dialog, *entries[0])
 
-    def apply_updates(self,package_choice=None):
+    def load_gallery_selection(self, dialog, aircraft, package):
+        if self.worker is not None or not self.authorized or self.gallery_dialog is not dialog:
+            return
+        dialog.loading(aircraft, package)
+        gate = self.gate
+        catalog = self.catalog
+        cached = self.gallery_cache if self.gallery_cache_file_id == package["file_id"] else {}
+
+        def work():
+            gate.check()
+            current = remote_catalog(gate)
+            if current != catalog:
+                return current, None
+            images = {}
+            for item in package.get("previews", []):
+                for kind in ("thumb", "full"):
+                    entry = item[kind]
+                    digest = entry["sha256"]
+                    content = images.get(digest, cached.get(digest))
+                    if content is None or len(content) != entry["size_bytes"]:
+                        content = fetch_preview(gate, package, item["index"], kind)
+                    images[digest] = content
+            return current, images
+
+        def done(result):
+            current, images = result
+            if images is None:
+                self.catalog_refreshed(current)
+                self.status.setText("Catalog changed — reopen the gallery to see current releases.")
+            elif self.gallery_dialog is dialog:
+                self.gallery_cache = images
+                self.gallery_cache_file_id = package["file_id"]
+                dialog.show_previews(aircraft, package, images, bool(self.profile))
+
+        self.task(work, done)
+
+    def install_gallery_selection(self, dialog):
+        if self.worker is None and dialog.package_choice is not None:
+            choice = dialog.package_choice
+            dialog.accept()
+            self.apply_updates(choice)
+
+    def apply_updates(self,package_choice=None,*,install_all=False):
         if not self.authorized or not self.gate or not self.catalog or not self.profile or self.worker is not None: return
         self.selections()
         selected={key for key,box in self.rows.items() if box.isChecked() and key in self.eligible}
         if package_choice is not None: selected={package_choice[0]}
+        elif install_all: selected=set(self.eligible)
         profile=self.profile
         if not selected: return
         if not (Path(profile)/"Config").is_dir():
@@ -342,7 +443,8 @@ class Manager(QWidget):
             results=[]
             for a,p,status,_ in jobs:
                 self.gate.check()
-                results.append(install(a,p,profile,fetch=lambda pkg,dest: fetch_package(self.gate,pkg,dest)))
+                results.append(install(a,p,profile,fetch=lambda pkg,dest: fetch_package(self.gate,pkg,dest),
+                                       exclude_previews=True))
             return data,results
         self.task(work,self.installed)
     def installed(self,result):
@@ -369,4 +471,9 @@ if __name__=="__main__":
     """)
     window=Manager()
     window.show()
+    if "--smoke-test" in sys.argv[1:]:
+        app.processEvents()
+        ready = window.isVisible() and window.windowTitle() == "F99th Livery Manager | v0.4.0-dev"
+        window.close()
+        sys.exit(0 if ready else 1)
     sys.exit(app.exec())

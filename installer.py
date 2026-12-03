@@ -14,6 +14,7 @@ from urllib.request import urlopen
 
 MAX_BYTES = 8 * 1024**3
 MAX_FILES = 20000
+PREVIEW_FOLDER = "F99th-Previews"
 
 def component(s):
     if not isinstance(s,str) or not s or s in (".","..") or s.rstrip(" .") != s or re.search(r'[<>:"/\\|?*\x00-\x1f]',s) or s.split(".")[0].upper() in {"CON","PRN","AUX","NUL",*(f"COM{i}" for i in range(1,10)),*(f"LPT{i}" for i in range(1,10))}:
@@ -102,7 +103,18 @@ def safe_dir(path):
     if path.exists() and not path.is_dir(): raise ValueError("Not a directory: "+str(path))
     path.mkdir(exist_ok=True)
 
-def install(a,p,profile,fetch=download):
+def remove_previews(stage):
+    reserved = PREVIEW_FOLDER.casefold()
+    for root, dirs, files in os.walk(stage):
+        for name in dirs[:]:
+            if name.casefold() == reserved:
+                shutil.rmtree(Path(root) / name)
+                dirs.remove(name)
+        if any(name.casefold() == reserved for name in files):
+            raise ValueError("Invalid preview directory")
+
+
+def install(a,p,profile,fetch=download,*,exclude_previews=False):
     target=validate_package(a,p)
     profile=Path(profile)
     if not profile.is_dir(): raise ValueError("Select existing DCS Saved Games profile")
@@ -139,12 +151,10 @@ def install(a,p,profile,fetch=download):
                 for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
             if archive.stat().st_size!=p["size_bytes"] or h.hexdigest()!=p["sha256"].lower(): raise ValueError("Package verification failed")
             names=extract(archive,stage)
-            if "previews" in p:
-                for n in names:
-                    reserved=stage/n/"F99th-Previews"
-                    if reserved.exists():
-                        if not reserved.is_dir() or reserved.is_symlink(): raise ValueError("Invalid preview directory")
-                        shutil.rmtree(reserved)
+            if exclude_previews or "previews" in p:
+                remove_previews(stage)
+                if any(not (stage / name / "description.lua").is_file() for name in names):
+                    raise ValueError("Reserved preview folder cannot be a livery")
             owned={component(n).casefold():n for n in old["folders"]} if old else {}
             existing={x.name.casefold():x for x in dest.iterdir()}
             for n in names:
