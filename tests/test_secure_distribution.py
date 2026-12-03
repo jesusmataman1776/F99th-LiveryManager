@@ -10,6 +10,7 @@ from PIL import Image
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
@@ -20,6 +21,7 @@ from quarantine_inspect import ScanBlocked
 from secure_store import Store, sign_catalog, verify_catalog
 from secure_client import fetch_package, fetch_preview, remote_catalog
 from publisher import prepare
+from publisher_upload import submit
 from installer import install
 from gallery import normalize
 from discord_gate import Gate, AuthorizationError
@@ -226,27 +228,57 @@ class StoreTests(unittest.TestCase):
         out=self.base/"prepared"; out.mkdir()
         release=prepare(template(),"hornet","FA-18C_hornet","fixture","1.0.0",source,out,"test",preview_paths=[image])
         archive=release/"fixture-1.0.0.zip"
-        uid=self.stage(archive.read_bytes())
-        entry=self.approve(uid=uid)
-        self.assertEqual(len(entry["previews"]),1)
-        thumb=self.store.preview(uid,1,"thumb",self.key.public_key())
-        with Image.open(io.BytesIO(thumb)) as preview:
-            self.assertEqual(preview.format,"JPEG")
-            self.assertLessEqual(preview.width,480)
-            self.assertLessEqual(preview.height,270)
-        gate=Gate("https://auth-test.invalid"); gate.token="t"*64
-        r=Mock(status_code=200,url=gate.base+f"/previews/{uid}/1/thumb",headers={})
-        r.__enter__=Mock(return_value=r); r.__exit__=Mock(return_value=False)
-        r.iter_content.return_value=[thumb]
-        with patch("secure_client.requests.get",return_value=r):
-            self.assertEqual(fetch_preview(gate,entry,1,"thumb"),thumb)
-            r.iter_content.return_value=[b"invalid"]
-            with self.assertRaises(ValueError): fetch_preview(gate,entry,1,"thumb")
-        profile=self.base/"DCS"; profile.mkdir()
-        a=self.catalog()["aircraft"][0]
-        def fetch(_,dest): dest.write_bytes(archive.read_bytes())
-        with patch("installer.check_dcs"):
-            install(a,entry,profile,fetch=fetch)
+        draft = json.loads((release/"release-draft.json").read_text(encoding="utf-8"))
+        package = draft["package"]
+        transport = tq.UploadTests("test_no_token")
+        transport.setUp()
+        self.addCleanup(transport.doCleanups)
+        env = {"F99TH_APPROVED_STORE": str(self.store.root),
+               "F99TH_CATALOG_PUBLIC_KEY": str(self.public), "LOCALAPPDATA": str(self.base)}
+        with patch.dict(os.environ, env):
+            transport.app = auth_server.create_app(clock=lambda: transport.t)
+            transport.c = transport.app.test_client()
+            gate = Gate("https://auth-test.invalid")
+            gate.token = transport.login()
+
+            def reply(url, response):
+                result = Mock(status_code=response.status_code, url=url, headers=response.headers)
+                with response:
+                    data = response.get_data()
+                result.raw.read.return_value = data
+                result.iter_content.return_value = [data]
+                result.__enter__ = Mock(return_value=result)
+                result.__exit__ = Mock(return_value=False)
+                return result
+
+            def upload(url, *, data, headers, **kwargs):
+                return reply(url, transport.c.post(urlsplit(url).path, data=data.read(), headers=headers))
+
+            def download(url, *, headers, **kwargs):
+                if urlsplit(url).netloc == "discord.com":
+                    return transport.discord_get(url)
+                return reply(url, transport.c.get(urlsplit(url).path, headers=headers))
+
+            with patch("publisher_upload.requests.post", side_effect=upload):
+                receipt = submit(gate, archive, proposed=META, expected_sha256=package["sha256"],
+                                 expected_size=package["size_bytes"])
+            uid = receipt["upload_id"]
+            self.assertEqual(self.catalog()["revision"], 0)
+            entry = self.store.approve(transport.root, self.w, uid, self.scan, self.key, META, "456")
+            self.assertEqual(len(entry["previews"]), 1)
+            with patch("secure_client.requests.get", side_effect=download):
+                a = remote_catalog(gate)["aircraft"][0]
+                signed = a["packages"][0]
+                self.assertEqual(signed, entry)
+                thumb = fetch_preview(gate, signed, 1, "thumb")
+                with Image.open(io.BytesIO(thumb)) as preview:
+                    self.assertEqual(preview.format, "JPEG")
+                    self.assertLessEqual(preview.width, 480)
+                    self.assertLessEqual(preview.height, 270)
+                profile = self.base/"DCS"
+                profile.mkdir()
+                with patch("installer.check_dcs"):
+                    install(a, signed, profile, fetch=lambda pkg, dest: fetch_package(gate, pkg, dest))
         livery=profile/"Liveries"/"FA-18C_hornet"/"Hornet"
         self.assertTrue((livery/"description.lua").is_file())
         self.assertFalse((livery/"F99th-Previews").exists())
