@@ -1,6 +1,8 @@
-name: Windows development build
+name: Windows Manager without Discord
 on:
   workflow_dispatch:
+  push:
+    branches: [build/no-discord]
 permissions:
   contents: read
 jobs:
@@ -14,9 +16,9 @@ jobs:
       - run: python -m compileall -q app.py installer.py updater.py tests
       - run: python -m unittest discover -s tests -v
       - run: python -m pip install -r requirements.txt
-      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name F99th-LiveryManager app.py
+      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name F99th-LiveryManager-no-discord app.py
       - uses: actions/upload-artifact@v4
         with:
-          name: F99th-LiveryManager-development
-          path: dist/F99th-LiveryManager.exe
+          name: F99th-LiveryManager-no-discord
+          path: dist/F99th-LiveryManager-no-discord.exe
           if-no-files-found: error
