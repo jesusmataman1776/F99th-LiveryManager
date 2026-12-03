@@ -278,7 +278,7 @@ def recover(profile, *, confirm=False):
         return recover_transaction(profile, lock)
 
 
-def install(a,p,profile,fetch=download,*,exclude_previews=False):
+def install(a,p,profile,fetch=download,*,exclude_previews=False,single_livery=False):
     target=validate_package(a,p)
     profile=Path(profile)
     if not profile.is_dir(): raise ValueError("Select existing DCS Saved Games profile")
@@ -288,7 +288,7 @@ def install(a,p,profile,fetch=download,*,exclude_previews=False):
     dest=profile/"Liveries"/target
     meta=profile/".f99th-livery-manager"
     with transaction_guard(meta):
-        return install_transaction(a, p, profile, fetch, dest, meta, target, exclude_previews)
+        return install_transaction(a, p, profile, fetch, dest, meta, target, exclude_previews, single_livery)
 
 
 def install_transaction(a, p, profile, fetch, dest, meta, target, exclude_previews):
@@ -308,6 +308,8 @@ def install_transaction(a, p, profile, fetch, dest, meta, target, exclude_previe
             if version(p["version"])<version(old["version"]): raise ValueError("Downgrade blocked")
             if p["version"]==old["version"]:
                 if old["sha256"]!=p["sha256"].lower(): raise ValueError("Changed package requires new version")
+                if single_livery and len(old["folders"]) != 1:
+                    raise ValueError("Legacy aircraft bundle requires migration to separate livery ZIPs")
                 if all((dest/component(n)/"description.lua").is_file() for n in old["folders"]): return "Already current"
         work=Path(tempfile.mkdtemp(prefix="transaction-",dir=meta))
         stage=work/"stage"; stage.mkdir()
@@ -321,6 +323,8 @@ def install_transaction(a, p, profile, fetch, dest, meta, target, exclude_previe
                 for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
             if archive.stat().st_size!=p["size_bytes"] or h.hexdigest()!=p["sha256"].lower(): raise ValueError("Package verification failed")
             names=extract(archive,stage)
+            if single_livery and len(names) != 1:
+                raise ValueError("Expected one livery directory per ZIP")
             if exclude_previews or "previews" in p:
                 remove_previews(stage)
                 if any(not (stage / name / "description.lua").is_file() for name in names):
