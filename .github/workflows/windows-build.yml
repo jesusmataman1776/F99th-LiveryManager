@@ -1,6 +1,12 @@
 name: Windows development build
 on:
   workflow_dispatch:
+  push:
+    branches: [build/qt-no-discord]
+    paths:
+      - installer.py
+      - qt_app.py
+      - .github/workflows/windows-build.yml
 permissions:
   contents: read
 jobs:
