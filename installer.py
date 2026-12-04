@@ -51,7 +51,7 @@ def check_dcs():
             raise RuntimeError("Close DCS before installation")
 
 def download(p,dest):
-    url="https://drive.google.com/uc?"+urlencode({"export":"download","id":p["file_id"]})
+    url="https://drive.usercontent.google.com/download?"+urlencode({"export":"download","confirm":"t","id":p["file_id"]})
     h=hashlib.sha256()
     total=0
     with urlopen(url,timeout=60) as r, open(dest,"xb") as f:
@@ -65,16 +65,21 @@ def download(p,dest):
     if total!=p["size_bytes"] or h.hexdigest()!=p["sha256"].lower():
         raise ValueError("Download size or SHA-256 mismatch")
 
-def extract(archive,stage):
+def extract(archive,stage,livery_folder=None):
     seen=set()
     roots={}
     total=0
     with zipfile.ZipFile(archive) as z:
         entries=z.infolist()
         if len(entries)>MAX_FILES: raise ValueError("Too many ZIP entries")
+        flat = any(entry.filename == "description.lua" for entry in entries)
+        if flat:
+            directory = component(livery_folder)
         for item in entries:
             name=item.filename
             parts=name.rstrip("/").split("/")
+            if flat:
+                parts.insert(0, directory)
             for part in parts: component(part)
             mode=(item.external_attr>>16)&0o170000
             if mode not in (0,stat.S_IFREG,stat.S_IFDIR):
@@ -291,7 +296,7 @@ def install(a,p,profile,fetch=download,*,exclude_previews=False,single_livery=Fa
         return install_transaction(a, p, profile, fetch, dest, meta, target, exclude_previews, single_livery)
 
 
-def install_transaction(a, p, profile, fetch, dest, meta, target, exclude_previews):
+def install_transaction(a, p, profile, fetch, dest, meta, target, exclude_previews, single_livery):
     lock=meta/"install.lock"
     try: lock.mkdir()
     except FileExistsError: raise RuntimeError("Another installation is active or recovery is required")
@@ -322,7 +327,7 @@ def install_transaction(a, p, profile, fetch, dest, meta, target, exclude_previe
             with archive.open("rb") as f:
                 for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
             if archive.stat().st_size!=p["size_bytes"] or h.hexdigest()!=p["sha256"].lower(): raise ValueError("Package verification failed")
-            names=extract(archive,stage)
+            names=extract(archive,stage,p.get("livery_folder",p["package_id"]))
             if single_livery and len(names) != 1:
                 raise ValueError("Expected one livery directory per ZIP")
             if exclude_previews or "previews" in p:
