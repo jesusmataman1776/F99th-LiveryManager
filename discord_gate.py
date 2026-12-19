@@ -7,7 +7,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
-POLICY = "f99th-skin-maker-or-mission-builder-v1"
+POLICY = "f99th-member-publisher-v2"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{32,256}")
 
 class AuthorizationError(RuntimeError):
