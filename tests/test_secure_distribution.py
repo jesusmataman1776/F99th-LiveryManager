@@ -160,6 +160,7 @@ class StoreTests(unittest.TestCase):
             t.c=t.app.test_client()
             self.assertEqual(t.c.get("/catalog").status_code,401)
             self.assertEqual(t.c.get("/packages/"+self.uid).status_code,401)
+            t.roles=[]
             token=t.login()
             h={"Authorization":"Bearer "+token}
             r=t.c.get("/catalog",headers=h)
@@ -169,7 +170,7 @@ class StoreTests(unittest.TestCase):
                 self.assertEqual(r.status_code,200)
                 self.assertEqual(r.data,self.data)
             self.assertEqual(t.c.get("/packages/"+"a"*32,headers=h).status_code,404)
-            t.roles=[]
+            t.roles=None
             self.assertEqual(t.c.get("/catalog",headers=h).status_code,403)
             self.assertEqual(t.c.get("/packages/"+self.uid,headers=h).status_code,401)
 
@@ -303,12 +304,13 @@ class StoreTests(unittest.TestCase):
             t.app=auth_server.create_app(clock=lambda:t.t); t.c=t.app.test_client()
             url=f"/previews/{uid}/1/thumb"
             self.assertEqual(t.c.get(url).status_code,401)
+            t.roles=[]
             h={"Authorization":"Bearer "+t.login()}
             r=t.c.get(url,headers=h)
             self.assertEqual(r.status_code,200)
             self.assertEqual(r.data,self.store.preview(uid,1,"thumb",self.key.public_key()))
             self.assertEqual(t.c.get(f"/previews/{self.uid}/1/thumb",headers=h).status_code,404)
-            t.roles=[]
+            t.roles=None
             self.assertEqual(t.c.get(url,headers=h).status_code,403)
 
     def test_proposal_upload_endpoint(self):

@@ -30,7 +30,7 @@ Example profile: `%USERPROFILE%\Saved Games\DCS` or an existing `DCS.openbeta` p
 
 ### 3.1 Sign in
 
-The new Manager requires current F99th Discord membership **and** either the **Skin Maker** or **Mission Builder** role. Ordinary membership alone is not sufficient under the current policy. A trusted authentication service must be configured by the administrator. Production deployment of that service is not confirmed.
+Manager permits current F99th Discord members who have completed membership screening to download approved liveries. Uploads require Skin Maker or Mission Builder and a server-approved Discord ID. A trusted authentication service must be configured by the administrator. Production deployment of that service is not confirmed.
 
 1. Start F99th Livery Manager. The initial status is **LOCKED — Discord verification required**.
 2. Select **Sign in with Discord**.
@@ -76,7 +76,7 @@ The Manager rechecks authorization, retrieves the catalog, and installs only eli
 
 ### 3.4 Sign out and close
 
-Select **Sign out** when finished. The client clears its local authorization and catalog. The development client attempts server-side session revocation. If the server cannot confirm revocation, the client remains locked and the session expires automatically. Closing without sign-out does not explicitly revoke the server session. While signed in, the Manager checks for new signed catalogs in the background. Use **Refresh catalog** for an immediate check. Installation requires confirmation. Open **Livery gallery** to browse previews and select **Install this livery** for one package.
+Select **Sign out** when finished. The client clears its local authorization and catalog. The server removes the local session and requests Discord revocation. Discord can invalidate other sessions sharing the same authorization. The logout response confirms local removal only. Check the discord_revocation audit event for upstream status. If the server cannot confirm revocation, the client remains locked and the session expires automatically. Closing without sign-out does not explicitly revoke the server session. While signed in, the Manager checks for new signed catalogs in the background. Use **Refresh catalog** for an immediate check. Installation requires confirmation. Open **Livery gallery** to browse previews and select **Install this livery** for one package.
 
 ## 4. Legacy Manager v0.3.0-dev
 
@@ -106,7 +106,7 @@ If submission completion is uncertain, ask the operator to check the receipts be
 
 | Symptom | Corrective action |
 | --- | --- |
-| Discord sign-in fails or Manager locks | Check network, approved authentication service, guild membership and role. Restart sign-in after correcting the condition. |
+| Discord sign-in fails or Manager locks | Check network, approved authentication service, guild membership and screening status. Restart sign-in after correcting the condition. |
 | Invalid DCS profile | Select the existing Saved Games profile containing Config. |
 | Catalog cannot load | Check network and authorized service availability. Report the error if it persists. |
 | Close DCS before installation | Close DCS and the dedicated server process if running. Retry with the correct profile. |

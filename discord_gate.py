@@ -71,7 +71,7 @@ class Gate:
                 raise AuthorizationError("Invalid login response")
             u = urlsplit(url)
             if (u.scheme != "https" or u.netloc != self.origin or u.username or u.password
-                    or u.path != "/auth/browser" or u.fragment):
+                    or u.path != "/auth/browser" or u.fragment or u.query != "flow=" + flow):
                 raise AuthorizationError("Unexpected login URL")
             self.flow = flow
             return url

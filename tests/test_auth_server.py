@@ -1,4 +1,5 @@
 """Offline backend security regression tests; no live Discord credentials."""
+import base64
 import hashlib
 import json
 import unittest
@@ -51,6 +52,7 @@ class BackendTests(unittest.TestCase):
         flow = r.json["flow_id"]
         r = self.c.get("/auth/browser", query_string={"flow": flow})
         self.assertEqual(r.status_code, 302)
+        self.params = parse_qs(urlsplit(r.location).query)
         state = parse_qs(urlsplit(r.location).query)["state"][0]
         return flow, state
 
@@ -126,9 +128,11 @@ class BackendTests(unittest.TestCase):
         flow, state = self.flow()
         self.assertEqual(self.callback(state).status_code, 403)
 
-    def test_role_removal_revokes(self):
+    def test_membership_loss_revokes(self):
         h = self.session()
         self.roles = []
+        self.assertEqual(self.check(h).status_code, 200)
+        self.roles = None
         self.assertEqual(self.check(h).status_code, 403)
         self.roles = [SKIN_MAKER_ID]
         self.assertEqual(self.check(h).status_code, 401)
@@ -186,3 +190,79 @@ class BackendTests(unittest.TestCase):
         with self.assertLogs(self.app.logger,level="INFO") as logs:
             self.assertEqual(self.check(h).status_code,401)
         self.assertTrue(any('"event":"session_expired"' in line for line in logs.output))
+
+    def test_pkce_per_flow(self):
+        _, state = self.flow()
+        challenge, = self.params["code_challenge"]
+        self.assertEqual(self.params["code_challenge_method"], ["S256"])
+        self.assertNotIn("code_verifier", self.params)
+        self.flow()
+        self.assertNotEqual(self.params["code_challenge"], [challenge])
+        self.assertEqual(self.callback(state).status_code, 200)
+        args = self.post_mock.call_args.kwargs
+        verifier = args["data"]["code_verifier"]
+        digest = hashlib.sha256(verifier.encode("ascii")).digest()
+        self.assertEqual(base64.urlsafe_b64encode(digest).decode().rstrip("="), challenge)
+        self.assertFalse(args["allow_redirects"])
+
+    def test_other_browser_cannot_consume_state(self):
+        _, state = self.flow()
+        other = self.app.test_client()
+        r = other.get("/auth/callback", query_string={"state": state, "code": CODE})
+        self.assertEqual(r.status_code, 400)
+        self.post_mock.assert_not_called()
+        self.assertEqual(self.callback(state).status_code, 200)
+
+    def test_denied_consent_ends_login(self):
+        flow, state = self.flow()
+        r = self.c.get("/auth/callback", query_string={"state": state, "error": "access_denied"})
+        self.assertEqual(r.status_code, 403)
+        self.assertIn("Max-Age=0", r.headers["Set-Cookie"])
+        self.assertEqual(self.finish(flow).status_code, 403)
+        self.post_mock.assert_not_called()
+
+    def test_revoke_only_once(self):
+        h = self.session()
+        self.post_mock.reset_mock()
+        for _ in range(2):
+            self.c.post("/auth/logout", headers=h)
+        self.post_mock.assert_called_once_with(
+            "https://discord.com/api/oauth2/token/revoke",
+            auth=("123456789", "mock-client-secret"),
+            data={"token": ACCESS, "token_type_hint": "access_token"},
+            timeout=8, allow_redirects=False)
+
+    def test_disconnect_during_logout(self):
+        h = self.session()
+        self.post_mock.side_effect = auth_server.requests.Timeout(ACCESS)
+        with self.assertLogs(self.app.logger, level="INFO") as logs:
+            self.assertTrue(self.c.post("/auth/logout", headers=h).json["revoked"])
+        self.assertEqual(self.check(h).status_code, 401)
+        self.assertIn('"confirmed":false', str(logs.output))
+        self.assertNotIn(ACCESS, str(logs.output))
+
+    def test_pending_and_bot_denied(self):
+        for user, member in (({"id": IDENT, "bot": True}, {"roles":[]}),
+                             ({"id": IDENT}, {"pending":True, "roles":[SKIN_MAKER_ID]})):
+            self.get_mock.side_effect = [self.reply(user), self.reply(member)]
+            flow, state = self.flow()
+            self.assertEqual(self.callback(state).status_code, 403)
+            self.assertEqual(self.finish(flow).status_code, 403)
+
+    def test_failed_exchange_has_no_fallback_or_sensitive_audit(self):
+        self.post_mock.side_effect = auth_server.requests.Timeout(CODE)
+        with self.assertLogs(self.app.logger, level="INFO") as logs:
+            flow, state = self.flow()
+            self.assertEqual(self.callback(state).status_code, 403)
+            self.assertEqual(self.callback(state).status_code, 400)
+            self.assertEqual(self.finish(flow).status_code, 403)
+        self.post_mock.assert_called_once()
+        for value in (flow, state, CODE, self.post_mock.call_args.kwargs["data"]["code_verifier"]):
+            self.assertNotIn(value, str(logs.output))
+
+    def test_ambiguous_callback_rejected(self):
+        flow, state = self.flow()
+        response = self.c.get("/auth/callback", query_string={"state":state, "code":[CODE, CODE]})
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.finish(flow).status_code, 403)
+        self.post_mock.assert_not_called()

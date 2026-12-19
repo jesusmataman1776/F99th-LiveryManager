@@ -35,7 +35,7 @@ class GateTests(unittest.TestCase):
         self.assertIsNone(self.gate.token)
 
     def test_start_failure_clears_state(self):
-        for url in ("http://auth-test.invalid/auth/browser", "https://other.invalid/auth/browser", BASE+"/other"):
+        for url in ("http://auth-test.invalid/auth/browser", "https://other.invalid/auth/browser", BASE+"/other", LOGIN+"extra", LOGIN+"&flow="+FLOW):
             with self.subTest(url=url):
                 with patch.object(self.gate, "request", return_value={"flow_id":FLOW,"authorize_url":url}):
                     with self.assertRaises(AuthorizationError):

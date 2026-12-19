@@ -1,4 +1,5 @@
 """Single-process development OAuth broker; deploy behind trusted HTTPS."""
+import base64
 import hashlib
 import json
 from datetime import datetime, timezone
@@ -150,10 +151,18 @@ def create_app(clock=None):
             if not f or f["status"]!="new": abort(400)
             state=secrets.token_urlsafe(32)
             binding=secrets.token_urlsafe(32)
-            states[state]={"flow":flow,"expires":f["expires"],"binding":hashlib.sha256(binding.encode()).hexdigest()}
+            verifier = secrets.token_urlsafe(48)
+            challenge = base64.urlsafe_b64encode(
+                hashlib.sha256(verifier.encode("ascii")).digest()
+            ).rstrip(b"=").decode("ascii")
+            states[state]={
+                "verifier": verifier, "flow": flow, "expires": f["expires"],
+                "binding": hashlib.sha256(binding.encode()).hexdigest(),
+            }
             f["status"]="waiting"
         response = redirect("https://discord.com/oauth2/authorize?"+urlencode({
-            "client_id":client,"response_type":"code","redirect_uri":callback,
+            "client_id":client,"response_type":"code",
+            "code_challenge":challenge,"code_challenge_method":"S256","redirect_uri":callback,
             "scope":"identify guilds.members.read","state":state,"prompt":"consent"}))
         response.set_cookie("__Host-f99th-oauth-"+state,binding,max_age=FLOW_TTL,secure=True,httponly=True,samesite="Lax",path="/")
         return response
@@ -161,6 +170,7 @@ def create_app(clock=None):
     def oauth_callback():
         with lock:
             purge()
+            if len(request.args.getlist("state")) != 1: abort(400)
             state=request.args.get("state","")
             entry=states.get(state)
             if not entry: abort(400)
@@ -172,11 +182,11 @@ def create_app(clock=None):
             f["status"]="processing"
         try:
             code=request.args.get("code")
-            if not code or request.args.get("error"): raise PermissionError()
+            if not code or len(request.args.getlist("code")) != 1 or "error" in request.args: raise PermissionError()
             exchange_started = now()
             r=requests.post("https://discord.com/api/oauth2/token", data={
                 "client_id":client,"client_secret":secret,"grant_type":"authorization_code",
-                "code":code,"redirect_uri":callback},timeout=10,allow_redirects=False)
+                "code":code,"code_verifier":entry["verifier"],"redirect_uri":callback},timeout=10,allow_redirects=False)
             r.raise_for_status()
             if r.status_code!=200: raise ValueError()
             tokens=r.json()
@@ -191,12 +201,14 @@ def create_app(clock=None):
                 if flows.get(entry["flow"]) is not f or f["expires"]<=now() or expiry<=now(): raise PermissionError()
                 f.update(status="ready",access=access,discord_id=ident,session_expiry=expiry)
             g.discord_id = ident
-            response=app.make_response("Discord access verified. Return to Livery Manager and select Complete sign-in.")
+            response=app.make_response("Discord access verified. Return to the F99th application and select Complete sign-in.")
             response.delete_cookie("__Host-f99th-oauth-"+state,path="/",secure=True,httponly=True,samesite="Lax")
             return response
         except Exception:
             with lock: flows.pop(entry["flow"],None)
-            return "Authorization failed. Return to the application and start a new login.",403
+            response = app.make_response(("Authorization failed. Start a new login.", 403))
+            response.delete_cookie("__Host-f99th-oauth-"+state,path="/",secure=True,httponly=True,samesite="Lax")
+            return response
     @app.post("/auth/finish")
     def finish():
         data=body()
@@ -226,7 +238,7 @@ def create_app(clock=None):
             ident=verify(s["access"],s["discord_id"])
             with lock:
                 if sessions.get(key) is not s or s["expires"]<=now(): raise PermissionError()
-            # Publication remains disabled until server-side upload authorization exists.
+            # Uploads require separate checks at /uploads. Publication is offline.
             if permission!="member": return jsonify(authorized=False,policy=POLICY),403
             return jsonify(authorized=True,discord_id=ident,policy=POLICY)
         except Exception:
@@ -357,6 +369,19 @@ def create_app(clock=None):
             if s:
                 g.discord_id = s["discord_id"]
                 audit("session_revoked", discord_id=s["discord_id"], reason="logout")
+        # Complete local logout first. Never hold the session lock during network I/O.
+        if s:
+            try:
+                result = requests.post(
+                    "https://discord.com/api/oauth2/token/revoke",
+                    auth=(client, secret),
+                    data={"token": s["access"], "token_type_hint": "access_token"},
+                    timeout=8, allow_redirects=False,
+                )
+                confirmed = result.status_code in (200, 204)
+            except requests.RequestException:
+                confirmed = False
+            audit("discord_revocation", discord_id=s["discord_id"], confirmed=confirmed)
         # Idempotent; do not disclose whether an unknown token ever existed.
         return jsonify(revoked=True)
 
