@@ -13,7 +13,7 @@ import threading
 from urllib.parse import urlencode, urlsplit
 import requests
 from flask import Flask, request, jsonify, redirect, abort, g, send_file
-from auth_policy import GUILD_ID, POLICY, member_allowed
+from auth_policy import GUILD_ID, POLICY, member_allowed, publisher_allowed
 from proposal import decode_proposal
 from quarantine import Quarantine, Rejected, Busy, Limits
 from quarantine_inspect import overlaps
@@ -110,13 +110,14 @@ def create_app(clock=None):
         r.raise_for_status()
         if r.status_code != 200: raise ValueError("Unexpected Discord response")
         return r.json()
-    def verify(token, expected_id=None):
+    def verify(token, expected_id=None, require_publisher=False):
         user = discord_get("/users/@me", token)
         ident = user.get("id")
         if not isinstance(ident,str) or not ident.isdigit() or user.get("bot") or (expected_id is not None and ident != expected_id):
             raise PermissionError("Invalid identity")
         member = discord_get("/users/@me/guilds/"+GUILD_ID+"/member", token)
-        if not member_allowed(member): raise PermissionError("Required role missing")
+        if not member_allowed(member): raise PermissionError("Membership required")
+        if require_publisher and not publisher_allowed(member): raise PermissionError("Publisher role required")
         return ident
     @app.after_request
     def no_cache(response):
@@ -148,17 +149,24 @@ def create_app(clock=None):
             f=flows.get(flow)
             if not f or f["status"]!="new": abort(400)
             state=secrets.token_urlsafe(32)
-            states[state]={"flow":flow,"expires":f["expires"]}
+            binding=secrets.token_urlsafe(32)
+            states[state]={"flow":flow,"expires":f["expires"],"binding":hashlib.sha256(binding.encode()).hexdigest()}
             f["status"]="waiting"
-        return redirect("https://discord.com/oauth2/authorize?"+urlencode({
+        response = redirect("https://discord.com/oauth2/authorize?"+urlencode({
             "client_id":client,"response_type":"code","redirect_uri":callback,
             "scope":"identify guilds.members.read","state":state,"prompt":"consent"}))
+        response.set_cookie("__Host-f99th-oauth-"+state,binding,max_age=FLOW_TTL,secure=True,httponly=True,samesite="Lax",path="/")
+        return response
     @app.get("/auth/callback")
     def oauth_callback():
         with lock:
             purge()
-            entry=states.pop(request.args.get("state",""),None)
+            state=request.args.get("state","")
+            entry=states.get(state)
             if not entry: abort(400)
+            binding=request.cookies.get("__Host-f99th-oauth-"+state,"")
+            if not hmac.compare_digest(entry["binding"],hashlib.sha256(binding.encode()).hexdigest()): abort(400)
+            states.pop(state)
             f=flows.get(entry["flow"])
             if not f or f["status"]!="waiting": abort(400)
             f["status"]="processing"
@@ -183,7 +191,9 @@ def create_app(clock=None):
                 if flows.get(entry["flow"]) is not f or f["expires"]<=now() or expiry<=now(): raise PermissionError()
                 f.update(status="ready",access=access,discord_id=ident,session_expiry=expiry)
             g.discord_id = ident
-            return "Discord access verified. Return to Livery Manager and select Complete sign-in."
+            response=app.make_response("Discord access verified. Return to Livery Manager and select Complete sign-in.")
+            response.delete_cookie("__Host-f99th-oauth-"+state,path="/",secure=True,httponly=True,samesite="Lax")
+            return response
         except Exception:
             with lock: flows.pop(entry["flow"],None)
             return "Authorization failed. Return to the application and start a new login.",403
@@ -233,7 +243,7 @@ def create_app(clock=None):
             abort(401)
         g.discord_id = session["discord_id"]
         try:
-            ident = verify(session["access"],session["discord_id"])
+            ident = verify(session["access"],session["discord_id"],require_publisher=require_uploader)
         except Exception:
             with lock:
                 if sessions.pop(key,None) is not None:
