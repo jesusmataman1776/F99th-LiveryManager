@@ -40,9 +40,6 @@ def create_app(clock=None):
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 4096
     root = os.environ.get("F99TH_QUARANTINE_DIR")
-    uploader_ids = frozenset(x.strip() for x in os.environ.get("F99TH_UPLOAD_DISCORD_IDS","").split(",") if x.strip())
-    if any(not re.fullmatch(r"[0-9]{1,22}",x) for x in uploader_ids):
-        raise ValueError("Invalid uploader allowlist")
     quarantine = Quarantine(root) if root else None
     store_path=os.environ.get("F99TH_APPROVED_STORE")
     pubkey_path=os.environ.get("F99TH_CATALOG_PUBLIC_KEY")
@@ -269,10 +266,6 @@ def create_app(clock=None):
         with lock:
             if sessions.get(key) is not session or session["expires"]<=now():
                 abort(401)
-            if require_uploader and ident not in uploader_ids:
-                sessions.pop(key, None)
-                audit("session_revoked", discord_id=ident, reason="uploader_not_listed")
-                abort(403)
         return session, ident
 
     @app.post("/uploads")

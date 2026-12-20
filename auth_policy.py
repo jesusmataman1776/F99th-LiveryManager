@@ -3,7 +3,7 @@ GUILD_ID = "302322959140519936"
 SKIN_MAKER_ID = "697613792871186442"
 MISSION_BUILDER_ID = "579701083459420183"
 ALLOWED_ROLES = frozenset((SKIN_MAKER_ID, MISSION_BUILDER_ID))
-POLICY = "f99th-member-publisher-v2"
+POLICY = "f99th-role-upload-v3"
 
 def member_allowed(member):
     """Accept only a member object retrieved by the server for GUILD_ID."""

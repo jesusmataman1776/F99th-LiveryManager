@@ -7,7 +7,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
-POLICY = "f99th-member-publisher-v2"
+POLICY = "f99th-role-upload-v3"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{32,256}")
 
 class AuthorizationError(RuntimeError):
@@ -57,7 +57,7 @@ class Gate:
                 raise LoginPending("Complete Discord login in the browser and try again.") from None
             if path == "/auth/check" and payload.get("permission") == "upload":
                 if exc.code == 403:
-                    raise AuthorizationError("Upload denied. Check squadron membership, role and uploader approval.") from None
+                    raise AuthorizationError("Upload denied. Check squadron membership and your Skin Makers or mission builder role.") from None
                 if exc.code == 503:
                     raise AuthorizationError("Upload quarantine unavailable.") from None
             raise AuthorizationError("Authorization request rejected") from None

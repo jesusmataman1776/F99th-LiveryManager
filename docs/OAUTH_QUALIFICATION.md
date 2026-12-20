@@ -18,7 +18,7 @@ Error logs and upstream providers can independently capture URLs. Before live si
 ## Acceptance
 
 1. Sign in with a screened regular member. Confirm catalog, preview and approved download access. Confirm upload denial. Check that denied consent and pending membership prevent login.
-2. Confirm a listed Skin Maker or Mission Builder can submit only to quarantine. Remove the role and verify upload denial. Reauthenticate for normal downloads. Remove guild membership and confirm access ends.
+2. Confirm a member with either qualifying role can submit only to quarantine. Remove the role and verify upload denial. Reauthenticate for normal downloads. Remove guild membership and confirm access ends.
 3. Verify the provider accepts S256 with the configured confidential app. Never retry without PKCE. Verify a different browser cannot complete the callback.
 4. Sign out. Verify local session rejection and a discord_revocation event with confirmed true. A false result requires separate Discord authorization removal. Use a dedicated test account because revocation can affect other sessions sharing that authorization.
 5. Record build SHA, UTC time and outcomes only. Stop the isolated broker after testing. Keep production services unchanged.

@@ -40,7 +40,7 @@ class UploadTests(unittest.TestCase):
         self.roles=[SKIN_MAKER_ID]
         self.env=patch.dict(os.environ,{"DISCORD_CLIENT_ID":"123456789",
             "DISCORD_CLIENT_SECRET":"mock-only","F99TH_AUTH_URL":"https://auth-test.invalid",
-            "F99TH_QUARANTINE_DIR":str(self.root),"F99TH_UPLOAD_DISCORD_IDS":IDENT})
+            "F99TH_QUARANTINE_DIR":str(self.root)})
         self.env.start()
         self.addCleanup(self.env.stop)
         self.app=auth_server.create_app(clock=lambda:self.t)
@@ -113,17 +113,23 @@ class UploadTests(unittest.TestCase):
             self.assertEqual(self.upload(archive(), token).status_code, 403)
             self.empty()
 
-    def test_listed_regular_member_cannot_submit(self):
+    def test_regular_member_cannot_submit(self):
         self.roles = []
         token = self.login()
         self.assertEqual(self.check_upload(token).status_code, 403)
         self.assertEqual(self.upload(archive(), token).status_code, 401)
         self.empty()
 
-    def test_role_alone_does_not_grant_upload_access(self):
-        with patch.dict(os.environ, {"F99TH_UPLOAD_DISCORD_IDS":"987654321"}):
-            self.c = auth_server.create_app(clock=lambda:self.t).test_client()
-        self.assertEqual(self.check_upload(self.login()).status_code, 403)
+    def test_either_role_can_submit_without_individual_approval(self):
+        for role in (SKIN_MAKER_ID, MISSION_BUILDER_ID):
+            with self.subTest(role=role):
+                self.roles = [role]
+                token = self.login()
+                self.assertTrue(self.check_upload(token).json["authorized"])
+                receipt = self.upload(archive(), token)
+                self.assertEqual(receipt.status_code, 202)
+                self.assertEqual(receipt.json["status"], "quarantined_pending_scan")
+                self.assertEqual(receipt.json["discord_id"], IDENT)
 
     def test_preflight_requires_configured_quarantine(self):
         with patch.dict(os.environ, {"F99TH_QUARANTINE_DIR":""}):
@@ -152,13 +158,18 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(self.upload(archive(),token).status_code,401)
         self.empty()
 
-    def test_allowlist_required_even_with_mission_role(self):
-        self.roles=[MISSION_BUILDER_ID]
-        with patch.dict(os.environ,{"F99TH_UPLOAD_DISCORD_IDS":""}):
-            self.app=auth_server.create_app(clock=lambda:self.t)
-            self.c=self.app.test_client()
-        self.assertEqual(self.upload(archive(),self.login()).status_code,403)
+    def test_legacy_list_and_claimed_role_cannot_grant_upload(self):
+        self.roles = ["999"]
+        with patch.dict(os.environ, {"F99TH_UPLOAD_DISCORD_IDS": IDENT}):
+            self.c = auth_server.create_app(clock=lambda:self.t).test_client()
+        response = self.upload(archive(), self.login(), headers={"X-Discord-Role": SKIN_MAKER_ID})
+        self.assertEqual(response.status_code, 403)
         self.empty()
+
+    def test_legacy_list_cannot_block_qualified_role(self):
+        with patch.dict(os.environ, {"F99TH_UPLOAD_DISCORD_IDS":"987654321"}):
+            self.c = auth_server.create_app(clock=lambda:self.t).test_client()
+        self.assertEqual(self.upload(archive(), self.login()).status_code, 202)
 
     def test_expired_session(self):
         token=self.login()

@@ -30,7 +30,7 @@ Example profile: `%USERPROFILE%\Saved Games\DCS` or an existing `DCS.openbeta` p
 
 ### 3.1 Sign in
 
-Manager permits current F99th Discord members who have completed membership screening to download approved liveries. Uploads require Skin Maker or Mission Builder and a server-approved Discord ID. A trusted authentication service must be configured by the administrator. Production deployment of that service is not confirmed.
+Manager permits current F99th Discord members who have completed membership screening to download approved liveries. Uploads require either Skin Makers or mission builder. A trusted authentication service must be configured by the administrator. Production deployment of that service is not confirmed.
 
 1. Start F99th Livery Manager. The initial status is **LOCKED — Discord verification required**.
 2. Select **Sign in with Discord**.
@@ -97,7 +97,7 @@ An administrator provides the trusted HTTPS development origin and separately pr
 2. Select **Load signed catalog**, choose a verified aircraft target, and enter the stable package ID, version, livery display name, and description.
 3. Choose a single livery folder containing `description.lua` and an existing output folder outside the livery folder.
 4. Choose the primary DCS screenshot and up to four additional PNG or JPEG screenshots.
-5. Select **Prepare individual livery**, review the package details, and select **Submit to quarantine**. The server checks current guild membership, qualifying roles, and the uploader allowlist.
+5. Select **Prepare individual livery**, review the package details, and select **Submit to quarantine**. The server checks current guild membership and a qualifying role.
 6. Retain the quarantine receipt ID. An operator scans the package and reviews the approval evidence before the signed catalog can advertise it.
 
 If submission completion is uncertain, ask the operator to check the receipts before retrying. See [Upload quarantine](UPLOAD_QUARANTINE.md) for limits.
