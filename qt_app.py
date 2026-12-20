@@ -141,7 +141,7 @@ class Manager(QWidget):
         self.complete.clicked.connect(self.finish_login)
         self.refresh=QPushButton("Refresh catalog")
         self.refresh.clicked.connect(lambda: self.refresh_catalog())
-        self.logout=QPushButton("Sign out")
+        self.logout=QPushButton("Sign out all sessions")
         self.logout.clicked.connect(self.signout)
         for w in (self.login,self.complete,self.refresh,self.logout): bar.addWidget(w)
         root.addLayout(bar)

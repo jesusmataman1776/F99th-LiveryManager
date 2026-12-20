@@ -75,7 +75,7 @@ class PublisherApp(tk.Tk):
         self.login_btn=button(11,"Discord sign-in",self.begin_discord,0)
         self.finish_btn=button(11,"Complete sign-in",self.finish_discord,2)
         self.publish_btn=button(13,"Submit to quarantine",self.submit_release,1)
-        self.logout_btn=button(13,"Discord sign-out",self.logout_discord,2)
+        self.logout_btn=button(13,"Sign out all sessions",self.logout_discord,2)
         self.status=tk.StringVar(value="Sign in with Discord and load the signed catalog.")
         ttk.Label(body,textvariable=self.status,wraplength=760).grid(row=14,column=0,columnspan=3,sticky="w",pady=15)
         for field in (self.aircraft, self.target, self.package, self.ver, self.source,

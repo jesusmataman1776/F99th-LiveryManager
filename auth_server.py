@@ -13,7 +13,7 @@ import time
 import threading
 from urllib.parse import urlencode, urlsplit
 import requests
-from flask import Flask, request, jsonify, redirect, abort, g, send_file
+from flask import Flask, request, jsonify, redirect, abort, g
 from auth_policy import GUILD_ID, POLICY, member_allowed, publisher_allowed
 from proposal import decode_proposal
 from quarantine import Quarantine, Rejected, Busy, Limits
@@ -28,6 +28,10 @@ GLOBAL_LIMIT = 600
 RATE_LIMITS = {"start": 10, "browser": 20, "oauth_callback": 20,
                "finish": 30, "check": 60, "logout": 30, "upload": 3, "catalog": 30, "package_download": 12, "preview_download": 60}
 BEARER = re.compile(r"[A-Za-z0-9_-]{32,256}")
+
+class MembershipLost(PermissionError):
+    """Discord no longer confirms current squadron membership."""
+
 
 def create_app(clock=None):
     client = os.environ["DISCORD_CLIENT_ID"]
@@ -50,6 +54,7 @@ def create_app(clock=None):
         raise ValueError("Quarantine and approved storage must be separate")
     catalog_key=public_key(pubkey_path) if pubkey_path else None
     flows, states, sessions = {}, {}, {}
+    revoking = set()
     lock = threading.RLock()
     now = clock or time.monotonic
     app.logger.setLevel(logging.INFO)
@@ -99,6 +104,29 @@ def create_app(clock=None):
                     mapping.pop(key, None)
                     if mapping is sessions:
                         audit("session_expired", discord_id=value["discord_id"])
+
+    def end_account(ident, reason):
+        # Caller holds lock. Pending callbacks may not know their identity yet.
+        for key, session in list(sessions.items()):
+            if session["discord_id"] == ident:
+                del sessions[key]
+                audit("session_revoked", discord_id=ident, reason=reason)
+        for flow, record in list(flows.items()):
+            if record.get("discord_id") == ident:
+                del flows[flow]
+            else:
+                record["blocked"].add(ident)
+
+    def failed_check(key, session, error):
+        with lock:
+            if sessions.get(key) is not session:
+                return
+            if isinstance(error, MembershipLost):
+                end_account(session["discord_id"], "membership_lost")
+            else:
+                del sessions[key]
+                audit("session_revoked", discord_id=session["discord_id"], reason="verification_failed")
+
     def body():
         value = request.get_json(silent=True)
         if not isinstance(value, dict): abort(400)
@@ -113,8 +141,14 @@ def create_app(clock=None):
         ident = user.get("id")
         if not isinstance(ident,str) or not ident.isdigit() or user.get("bot") or (expected_id is not None and ident != expected_id):
             raise PermissionError("Invalid identity")
-        member = discord_get("/users/@me/guilds/"+GUILD_ID+"/member", token)
-        if not member_allowed(member): raise PermissionError("Membership required")
+        try:
+            member = discord_get("/users/@me/guilds/"+GUILD_ID+"/member", token)
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                raise MembershipLost() from None
+            raise
+        if not member_allowed(member):
+            raise MembershipLost()
         if require_publisher and not publisher_allowed(member): raise PermissionError("Publisher role required")
         return ident
     @app.after_request
@@ -137,7 +171,7 @@ def create_app(clock=None):
             purge()
             if len(flows)>=100: abort(429)
             flow=secrets.token_urlsafe(32)
-            flows[flow]={"challenge":challenge,"expires":now()+FLOW_TTL,"status":"new"}
+            flows[flow]={"challenge":challenge,"expires":now()+FLOW_TTL,"status":"new","blocked":set(revoking)}
         return jsonify(flow_id=flow,authorize_url=base+"/auth/browser?"+urlencode({"flow":flow}))
     @app.get("/auth/browser")
     def browser():
@@ -196,6 +230,8 @@ def create_app(clock=None):
             ident=verify(access)
             with lock:
                 if flows.get(entry["flow"]) is not f or f["expires"]<=now() or expiry<=now(): raise PermissionError()
+                if ident in f["blocked"] or ident in revoking:
+                    raise PermissionError()
                 f.update(status="ready",access=access,discord_id=ident,session_expiry=expiry)
             g.discord_id = ident
             response=app.make_response("Discord access verified. Return to the F99th application and select Complete sign-in.")
@@ -220,6 +256,7 @@ def create_app(clock=None):
             token=secrets.token_urlsafe(48)
             sessions[hashlib.sha256(token.encode()).hexdigest()]={"access":f["access"],"discord_id":f["discord_id"],"expires":f["session_expiry"]}
             flows.pop(flow)
+            audit("session_started", discord_id=f["discord_id"])
             g.discord_id = f["discord_id"]
         return jsonify(session_token=token)
     @app.post("/auth/check")
@@ -243,10 +280,8 @@ def create_app(clock=None):
             # Uploads require separate checks at /uploads. Publication is offline.
             if permission!="member": return jsonify(authorized=False,policy=POLICY),403
             return jsonify(authorized=True,discord_id=ident,policy=POLICY)
-        except Exception:
-            with lock:
-                if sessions.pop(key,None) is not None:
-                    audit("session_revoked", discord_id=s["discord_id"], reason="verification_failed")
+        except Exception as exc:
+            failed_check(key, s, exc)
             return jsonify(authorized=False,policy=POLICY),403
 
     def upload_identity(key, require_uploader=True):
@@ -258,10 +293,8 @@ def create_app(clock=None):
         g.discord_id = session["discord_id"]
         try:
             ident = verify(session["access"],session["discord_id"],require_publisher=require_uploader)
-        except Exception:
-            with lock:
-                if sessions.pop(key,None) is not None:
-                    audit("session_revoked",discord_id=session["discord_id"],reason="verification_failed")
+        except Exception as exc:
+            failed_check(key, session, exc)
             abort(403)
         with lock:
             if sessions.get(key) is not session or session["expires"]<=now():
@@ -337,9 +370,20 @@ def create_app(clock=None):
         except Exception:
             abort(503)
         try:
-            upload_identity(key,require_uploader=False)
-            response=send_file(f,mimetype="application/zip",as_attachment=True,
-                               download_name=upload_id+".zip",conditional=False,etag=False)
+            session, ident = upload_identity(key, require_uploader=False)
+
+            def blocks():
+                with f:
+                    while chunk := f.read(64 * 1024):
+                        with lock:
+                            if sessions.get(key) is not session or session["expires"] <= now():
+                                audit("download_stopped", discord_id=ident, reason="session_ended")
+                                return
+                        yield chunk
+
+            response = app.response_class(blocks(), mimetype="application/zip")
+            response.call_on_close(f.close)  # Includes HEAD and unstarted responses.
+            response.headers.set("Content-Disposition", "attachment", filename=upload_id+".zip")
             response.content_length=entry["size_bytes"]
             return response
         except Exception:
@@ -365,10 +409,11 @@ def create_app(clock=None):
         key = bearer_key()
         with lock:
             purge()
-            s = sessions.pop(key, None)
+            s = sessions.get(key)
             if s:
                 g.discord_id = s["discord_id"]
-                audit("session_revoked", discord_id=s["discord_id"], reason="logout")
+                revoking.add(g.discord_id)
+                end_account(g.discord_id, "logout")
         # Complete local logout first. Never hold the session lock during network I/O.
         if s:
             try:
@@ -381,6 +426,9 @@ def create_app(clock=None):
                 confirmed = result.status_code in (200, 204)
             except requests.RequestException:
                 confirmed = False
+            finally:
+                with lock:
+                    revoking.discard(s["discord_id"])
             audit("discord_revocation", discord_id=s["discord_id"], confirmed=confirmed)
         # Idempotent; do not disclose whether an unknown token ever existed.
         return jsonify(revoked=True)

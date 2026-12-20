@@ -323,3 +323,28 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(r.json["discord_id"],tq.IDENT)
         r=t.upload(self.data,token,headers={"X-F99th-Proposal":"invalid!"})
         self.assertEqual(r.status_code,400)
+
+    def test_package_transfer_stops_at_logout_or_expiry(self):
+        t = tq.UploadTests("test_no_token")
+        t.setUp()
+        self.addCleanup(t.doCleanups)
+        with patch.dict(os.environ, {"F99TH_APPROVED_STORE": str(self.store.root),
+                                     "F99TH_CATALOG_PUBLIC_KEY": str(self.public)}):
+            for reason in ("logout", "expiry"):
+                with self.subTest(reason=reason):
+                    t.app = auth_server.create_app(clock=lambda: t.t)
+                    t.c = t.app.test_client()
+                    h = {"Authorization": "Bearer " + t.login()}
+                    data = b"x" * (256 * 1024)
+                    source = io.BytesIO(data)
+                    with patch.object(Store, "open_package", return_value=(source, {"size_bytes": len(data)})):
+                        with t.c.get("/packages/" + self.uid, headers=h, buffered=False) as response:
+                            self.assertEqual(response.status_code, 200)
+                            stream = iter(response.response)
+                            self.assertTrue(next(stream))
+                            if reason == "logout":
+                                t.c.post("/auth/logout", headers=h)
+                            else:
+                                t.t += 3600
+                            self.assertEqual(list(stream), [])
+                    self.assertTrue(source.closed)

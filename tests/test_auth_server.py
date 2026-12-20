@@ -271,3 +271,61 @@ class BackendTests(unittest.TestCase):
         self.session()
         self.assertEqual(self.get_mock.call_args.args[0],
                          "https://discord.com/api/v10/users/@me/guilds/302322959140519936/member")
+
+    def test_logout_closes_sibling_even_when_discord_is_offline(self):
+        first, second = self.session(), self.session()
+        self.post_mock.side_effect = auth_server.requests.Timeout()
+        self.c.post("/auth/logout", headers=first)
+        self.assertEqual(self.check(second).status_code, 401)
+
+    def test_logout_invalidates_ready_and_pending_signins(self):
+        h = self.session()
+        ready, state = self.flow()
+        self.assertEqual(self.callback(state).status_code, 200)
+        _, pending = self.flow()
+        self.c.post("/auth/logout", headers=h)
+        self.assertEqual(self.finish(ready).status_code, 403)
+        self.assertEqual(self.callback(pending).status_code, 403)
+        self.assertEqual(self.check(self.session()).status_code, 200)
+
+    def test_logout_isolated_by_identity(self):
+        first = self.session()
+        with patch(__name__ + ".IDENT", "987654321"):
+            second = self.session()
+            self.c.post("/auth/logout", headers=first)
+            self.assertEqual(self.check(second).status_code, 200)
+
+    def test_login_started_during_revocation_is_denied(self):
+        h = self.session()
+        pending = []
+        def revoke(*args, **kwargs):
+            pending.append(self.flow()[1])
+            return self.reply({})
+        self.post_mock.side_effect = revoke
+        self.c.post("/auth/logout", headers=h)
+        self.post_mock.side_effect = self.discord_post
+        self.assertEqual(self.callback(pending[0]).status_code, 403)
+
+    def test_account_loses_membership_across_sessions(self):
+        first, second = self.session(), self.session()
+        self.roles = None
+        self.assertEqual(self.check(first).status_code, 403)
+        self.roles = []
+        self.assertEqual(self.check(second).status_code, 401)
+
+    def test_expiry_during_revalidation(self):
+        h = self.session()
+        def delayed(url, **kwargs):
+            self.t = 3600
+            return self.discord_get(url, **kwargs)
+        self.get_mock.side_effect = delayed
+        self.assertEqual(self.check(h).status_code, 403)
+        self.assertEqual(self.check(h).status_code, 401)
+
+    def test_discord_404_revokes_other_session(self):
+        first, other = self.session(), self.session()
+        missing = auth_server.requests.Response()
+        missing.status_code = 404
+        self.get_mock.side_effect = [self.reply({"id": IDENT}), missing]
+        self.assertEqual(self.check(first).status_code, 403)
+        self.assertEqual(self.check(other).status_code, 401)
