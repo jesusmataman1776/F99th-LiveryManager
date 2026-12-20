@@ -1,5 +1,6 @@
 """Single-process development OAuth broker; deploy behind trusted HTTPS."""
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 from datetime import datetime, timezone
@@ -326,15 +327,20 @@ def create_app(clock=None):
             except (ValueError, RecursionError):
                 abort(400)
         try:
-            with quarantine.stage(request.stream,length,checksum) as commit:
-                # Recheck Discord after validation; serialize final acceptance with logout.
-                current, verified = upload_identity(key)
-                with lock:
-                    if current is not session or verified != ident or sessions.get(key) is not session or session["expires"]<=now():
-                        abort(401)
-                    receipt = commit(verified,proposed)
-                    audit("upload_quarantined",discord_id=verified,upload_id=receipt["upload_id"],
-                          sha256=receipt["sha256"],size_bytes=receipt["size_bytes"])
+            with quarantine.stage(request.stream,length,checksum,single_livery=True) as commit:
+                @contextmanager
+                def authorized_commit():
+                    # Keep hashing and Discord network I/O outside the session lock.
+                    current, verified = upload_identity(key)
+                    with lock:
+                        if (current is not session or verified != ident
+                                or sessions.get(key) is not session or session["expires"] <= now()):
+                            abort(401)
+                        yield
+
+                receipt = commit(ident, proposed, guard=authorized_commit)
+                audit("upload_quarantined", discord_id=ident, upload_id=receipt["upload_id"],
+                      sha256=receipt["sha256"], size_bytes=receipt["size_bytes"])
             return jsonify(receipt),202
         except Rejected as exc:
             audit("upload_rejected",discord_id=ident,reason=str(exc))
@@ -342,7 +348,7 @@ def create_app(clock=None):
         except Busy as exc:
             audit("upload_unavailable",discord_id=ident,reason=str(exc))
             return jsonify(error=str(exc)),503
-        except OSError:
+        except (OSError, ValueError):
             audit("upload_storage_failure",discord_id=ident)
             return jsonify(error="quarantine unavailable"),503
 

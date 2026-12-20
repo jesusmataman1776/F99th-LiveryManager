@@ -9,10 +9,18 @@ POST /uploads accepts a raw application/zip body with Content-Length, a lowercas
 Development limits:
 - 256 MiB compressed archive; 1 GiB expanded total; 128 MiB per member.
 - 2,000 ZIP entries; 200:1 maximum per-member expansion; 4 MiB central directory.
-- 2 GiB storage quota; 100 package directories; 64 MiB minimum free-space reserve at intake; one concurrent upload per process; three upload requests per peer per minute.
+- 2 GiB storage quota; 100 package directories; 64 MiB minimum free-space reserve at intake; one concurrent upload per quarantine directory across cooperating processes; three upload requests per peer per minute.
 - ZIP stored/deflated only; no encrypted entries, ZIP64, archive comments, links, duplicate paths, case collisions, traversal, or unsafe Windows names.
 - Each top-level livery directory requires UTF-8 description.lua (256 KiB maximum); other files limited to DDS, PNG, JPEG or BMP with matching initial signatures. These checks are not full image decoding or Lua safety analysis. Validate the provisional allowlist against real squadron assets before release.
 
 Receipts include server-verified Discord ID, SHA-256, length, counts, timestamp and quarantined_pending_scan state. The secure Publisher submits through the authenticated endpoint. Its legacy direct-write function is disabled. Previously distributed executables and existing Drive permissions are not revoked by this source change.
 
 Development qualification and operating procedures are documented in [moderation and storage qualification](MODERATION.md). Keep audit files restricted and qualify the actual HTTPS proxy limits, OAuth and file permissions with development identities before approving service use.
+
+## SEC-04 intake controls
+
+The HTTP endpoint accepts one livery per ZIP. The service checks the stored archive hash again before final authorization. It rechecks Discord membership and role before moving the staged directory into the queue. Only the separate moderation procedure can release an approved package.
+
+Keep the zero-byte .upload.lock file in place. A process exit releases the operating system lock. Do not delete this file while the broker is running. Incomplete .incoming- directories count toward the quota and remain outside the moderation queue. Inspect abandoned staging directories with intake stopped before cleanup.
+
+Use a dedicated local directory with restricted permissions. Only the broker and trusted administrators should have write access. Verify inherited permissions for inspection operators and deny ordinary users direct access. The broker checks directory identity and rejects linked storage entries. These checks depend on the host preventing unauthorized changes to the directory and its parents. Keep the authentication broker single-process because sessions remain in memory.

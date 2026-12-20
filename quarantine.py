@@ -8,11 +8,10 @@ import re
 import shutil
 import stat
 import struct
-import threading
 import uuid
 import zipfile
 import zlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,7 +50,7 @@ def no_link(path):
 @contextmanager
 def operator_lock(path, busy_message):
     """Keep the lock filename stable. The OS releases the lock if its owner exits."""
-    if path.exists() and not no_link(path):
+    if (path.exists() or path.is_symlink()) and not no_link(path):
         raise ValueError("Unsafe operator lock")
     fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
@@ -192,29 +191,45 @@ class Quarantine:
         if root.is_relative_to(source) or source.is_relative_to(root):
             raise ValueError("Quarantine must be outside the source directory")
         self.root, self.limits = root, limits
-        self.lock = threading.Lock()
+        self.identity = root.stat()
+
+    def check_root(self):
+        if (not all(no_link(p) for p in (self.root, *self.root.parents))
+                or not os.path.samestat(self.identity, self.root.stat())):
+            raise Busy("quarantine_storage_invalid")
 
     @contextmanager
-    def stage(self, stream, length, expected):
+    def stage(self, stream, length, expected, *, single_livery=False):
         if not 0 < length <= self.limits.archive:
             raise Rejected("upload_size")
-        if not self.lock.acquire(blocking=False):
-            raise Busy("upload_busy")
-        folder = None
+        self.check_root()
+        with operator_lock(self.root / ".upload.lock", "upload_busy"):
+            with self._stage(stream, length, expected, single_livery) as commit:
+                yield commit
+
+    @contextmanager
+    def _stage(self, stream, length, expected, single_livery):
+        folder = identity = None
         try:
-            items = list(self.root.iterdir())
-            used = 0
-            for item in items:
+            used = count = 0
+            for item in self.root.iterdir():
+                if item.name == ".upload.lock":
+                    continue
                 if not no_link(item) or not item.is_dir():
                     raise Busy("quarantine_storage_invalid")
+                count += 1
+                if count >= self.limits.packages:
+                    raise Busy("quarantine_capacity")
                 for f in item.iterdir():
-                    if not no_link(f) or not f.is_file():
+                    info = f.lstat()
+                    if not no_link(f) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                         raise Busy("quarantine_storage_invalid")
-                    used += f.stat().st_size
-            if (len(items)>=self.limits.packages or used+length+4096>self.limits.quota
+                    used += info.st_size
+            if (count >= self.limits.packages or used+length+4096>self.limits.quota
                     or shutil.disk_usage(self.root).free < length+4096+64*1024**2):
                 raise Busy("quarantine_capacity")
             folder = create_staging_directory(self.root, ".incoming-")
+            identity = folder.stat()
             archive = folder/"package.zip"
             digest = hashlib.sha256()
             size = 0
@@ -234,11 +249,27 @@ class Quarantine:
             if not hmac.compare_digest(actual,expected):
                 raise Rejected("checksum_mismatch")
             details = validate_zip(archive,self.limits)
-            def commit(discord_id, proposed=None):
+            if single_livery and details["livery_count"] != 1:
+                raise Rejected("one_livery_required")
+
+            def commit(discord_id, proposed=None, *, guard=nullcontext):
+                nonlocal folder
+                if folder is None:
+                    raise Rejected("already_committed")
                 if not isinstance(discord_id, str) or not re.fullmatch(r"[0-9]{1,22}", discord_id):
                     raise Rejected("invalid_uploader")
                 if proposed is not None:
                     validate_proposal(proposed)
+                self.check_root()
+                if not no_link(folder) or not os.path.samestat(identity, folder.stat()):
+                    raise Busy("quarantine_storage_invalid")
+                info = archive.lstat()
+                if (not no_link(archive) or not stat.S_ISREG(info.st_mode)
+                        or info.st_nlink != 1 or info.st_size != size):
+                    raise Rejected("staged_archive_changed")
+                with archive.open("rb") as src:
+                    if not hmac.compare_digest(hashlib.file_digest(src, "sha256").hexdigest(), actual):
+                        raise Rejected("staged_archive_changed")
                 upload_id = uuid.uuid4().hex
                 meta = {"upload_id":upload_id,"discord_id":discord_id,"sha256":actual,
                         "size_bytes":size,"status":"quarantined_pending_scan",
@@ -250,13 +281,14 @@ class Quarantine:
                     f.flush()
                     os.fsync(f.fileno())
                 sync_directory(folder)
-                folder.rename(self.root/upload_id)
+                with guard():
+                    folder.rename(self.root/upload_id)
+                    folder = None
                 sync_directory(self.root)
                 return meta
             yield commit
         finally:
-            try:
-                if folder is not None and folder.exists():
+            if identity is not None and folder is not None and folder.exists():
+                self.check_root()
+                if no_link(folder) and os.path.samestat(identity, folder.stat()):
                     shutil.rmtree(folder)
-            finally:
-                self.lock.release()

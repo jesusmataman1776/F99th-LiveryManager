@@ -82,7 +82,7 @@ class UploadTests(unittest.TestCase):
         return self.c.post("/uploads",data=data,content_type=media,headers=h)
 
     def empty(self):
-        self.assertEqual(list(self.root.iterdir()),[])
+        self.assertEqual([p for p in self.root.iterdir() if p.name != ".upload.lock"], [])
 
     def test_valid_quarantined_receipt_and_no_publication(self):
         token=self.login()
@@ -142,6 +142,13 @@ class UploadTests(unittest.TestCase):
         with patch.object(gate, "request", return_value={"session_token":"s"*64}), patch.object(gate, "check") as check:
             gate.finish("upload")
             check.assert_called_once_with("upload")
+
+    def test_multiple_liveries_rejected_at_intake(self):
+        data = archive([("One/description.lua", LUA), ("Two/description.lua", LUA)])
+        r = self.upload(data, self.login())
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json["error"], "one_livery_required")
+        self.empty()
 
     def test_no_token(self):
         self.assertEqual(self.upload(archive()).status_code,401)
@@ -264,7 +271,7 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             with q.stage(io.BytesIO(data),len(data),hashlib.sha256(data).hexdigest()) as commit:
                 commit(IDENT)
-        self.assertEqual(list(self.root.iterdir()),[])
+        self.assertEqual([p for p in self.root.iterdir() if p.name != ".upload.lock"], [])
 
     def test_traversal(self):
         self.reject(archive([("Hornet/description.lua",LUA),("../escape.dds",DDS)]))
@@ -326,7 +333,7 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             with q.stage(io.BytesIO(data[:-1]),len(data),hashlib.sha256(data).hexdigest()):
                 pass
-        self.assertEqual(list(self.root.iterdir()),[])
+        self.assertEqual([p for p in self.root.iterdir() if p.name != ".upload.lock"], [])
 
     def test_quota(self):
         data=archive()
@@ -343,7 +350,74 @@ class ArchiveTests(unittest.TestCase):
             with self.assertRaises(Busy):
                 with q.stage(io.BytesIO(data),len(data),h):
                     pass
-        self.assertEqual(list(self.root.iterdir()),[])
+        self.assertEqual([p for p in self.root.iterdir() if p.name != ".upload.lock"], [])
+
+    def stage_fixture(self, q):
+        data = archive()
+        return q.stage(io.BytesIO(data), len(data), hashlib.sha256(data).hexdigest())
+
+    def test_two_brokers_share_intake_lock(self):
+        with self.stage_fixture(Quarantine(self.root)):
+            with self.assertRaises(Busy):
+                with self.stage_fixture(Quarantine(self.root)):
+                    self.fail("second reservation accepted")
+
+    def test_other_process_cannot_reserve_same_storage(self):
+        import subprocess
+        import sys
+        probe = """
+import sys
+from pathlib import Path
+from quarantine import operator_lock, Busy
+try:
+    with operator_lock(Path(sys.argv[1]) / '.upload.lock', 'upload_busy'):
+        sys.exit(1)
+except Busy:
+    sys.exit(0)
+"""
+        with self.stage_fixture(Quarantine(self.root)):
+            result = subprocess.run([sys.executable, "-c", probe, str(self.root)],
+                                    cwd=Path(__file__).resolve().parents[1], timeout=20)
+            self.assertEqual(result.returncode, 0)
+
+    def test_replaced_root_denied(self):
+        root = self.root / "uploads"
+        root.mkdir()
+        q = Quarantine(root)
+        root.rename(self.root / "old")
+        root.mkdir()
+        with self.assertRaises(Busy):
+            with self.stage_fixture(q):
+                self.fail("replacement used")
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_changed_archive_never_committed(self):
+        with self.assertRaises(Rejected):
+            with self.stage_fixture(Quarantine(self.root)) as commit:
+                path = next(self.root.glob(".incoming-*/package.zip"))
+                path.write_bytes(b"x" * path.stat().st_size)
+                commit(IDENT)
+        self.assertFalse(list(self.root.glob("*/package.zip")))
+
+    def test_hardlinked_storage_blocks_intake(self):
+        with self.stage_fixture(Quarantine(self.root)) as commit:
+            folder = self.root / commit(IDENT)["upload_id"]
+        (folder / "another.zip").hardlink_to(folder / "package.zip")
+        with self.assertRaises(Busy):
+            with self.stage_fixture(Quarantine(self.root)):
+                self.fail("unsafe storage accepted")
+
+    def test_capacity_includes_orphaned_staging(self):
+        (self.root / (".incoming-" + "a"*32)).mkdir()
+        with self.assertRaisesRegex(Busy, "quarantine_capacity"):
+            with self.stage_fixture(Quarantine(self.root, replace(Limits(), packages=1))):
+                self.fail("staging ignored")
+
+    def test_free_space_reserve(self):
+        with patch("quarantine.shutil.disk_usage", return_value=Mock(free=64*1024**2)):
+            with self.assertRaisesRegex(Busy, "quarantine_capacity"):
+                with self.stage_fixture(Quarantine(self.root)):
+                    self.fail("reserve consumed")
 
     def test_direct_drive_publication_disabled(self):
         service=Mock()
