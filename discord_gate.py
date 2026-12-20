@@ -55,6 +55,11 @@ class Gate:
         except HTTPError as exc:
             if path == "/auth/finish" and exc.code == 409:
                 raise LoginPending("Complete Discord login in the browser and try again.") from None
+            if path == "/auth/check" and payload.get("permission") == "upload":
+                if exc.code == 403:
+                    raise AuthorizationError("Upload denied. Check squadron membership, role and uploader approval.") from None
+                if exc.code == 503:
+                    raise AuthorizationError("Upload quarantine unavailable.") from None
             raise AuthorizationError("Authorization request rejected") from None
         except AuthorizationError:
             raise
@@ -79,7 +84,7 @@ class Gate:
             self.clear()
             raise
 
-    def finish(self):
+    def finish(self, permission="member"):
         if not self.flow or not self.proof:
             raise AuthorizationError("Start Discord sign-in first")
         try:
@@ -89,7 +94,7 @@ class Gate:
                 raise AuthorizationError("Invalid login response")
             self.flow = self.proof = None
             self.token = token
-            return self.check()
+            return self.check(permission)
         except LoginPending:
             raise
         except Exception:

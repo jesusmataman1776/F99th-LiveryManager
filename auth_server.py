@@ -228,6 +228,11 @@ def create_app(clock=None):
     @app.post("/auth/check")
     def check():
         permission=body().get("permission")
+        if permission == "upload":
+            _, ident = upload_identity(bearer_key())
+            if quarantine is None:
+                abort(503)
+            return jsonify(authorized=True, discord_id=ident, policy=POLICY)
         key=bearer_key()
         with lock:
             purge()
@@ -265,6 +270,8 @@ def create_app(clock=None):
             if sessions.get(key) is not session or session["expires"]<=now():
                 abort(401)
             if require_uploader and ident not in uploader_ids:
+                sessions.pop(key, None)
+                audit("session_revoked", discord_id=ident, reason="uploader_not_listed")
                 abort(403)
         return session, ident
 

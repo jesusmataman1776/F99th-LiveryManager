@@ -100,6 +100,43 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(self.c.post("/publish",json={}).status_code,404)
         self.assertEqual(self.c.post("/auth/check",headers={"Authorization":"Bearer "+token},json={"permission":"publisher"}).status_code,403)
 
+    def check_upload(self, token):
+        return self.c.post("/auth/check", json={"permission":"upload"},
+                           headers={"Authorization":"Bearer "+token})
+
+    def test_upload_permission_and_recheck(self):
+        for role in (SKIN_MAKER_ID, MISSION_BUILDER_ID):
+            self.roles = [role]
+            token = self.login()
+            self.assertTrue(self.check_upload(token).json["authorized"])
+            self.roles = []
+            self.assertEqual(self.upload(archive(), token).status_code, 403)
+            self.empty()
+
+    def test_listed_regular_member_cannot_submit(self):
+        self.roles = []
+        token = self.login()
+        self.assertEqual(self.check_upload(token).status_code, 403)
+        self.assertEqual(self.upload(archive(), token).status_code, 401)
+        self.empty()
+
+    def test_role_alone_does_not_grant_upload_access(self):
+        with patch.dict(os.environ, {"F99TH_UPLOAD_DISCORD_IDS":"987654321"}):
+            self.c = auth_server.create_app(clock=lambda:self.t).test_client()
+        self.assertEqual(self.check_upload(self.login()).status_code, 403)
+
+    def test_preflight_requires_configured_quarantine(self):
+        with patch.dict(os.environ, {"F99TH_QUARANTINE_DIR":""}):
+            self.c = auth_server.create_app(clock=lambda:self.t).test_client()
+        self.assertEqual(self.check_upload(self.login()).status_code, 503)
+
+    def test_gate_requests_upload_at_finish(self):
+        gate = Gate("https://auth-test.invalid")
+        gate.flow, gate.proof = "x"*43, "y"*43
+        with patch.object(gate, "request", return_value={"session_token":"s"*64}), patch.object(gate, "check") as check:
+            gate.finish("upload")
+            check.assert_called_once_with("upload")
+
     def test_no_token(self):
         self.assertEqual(self.upload(archive()).status_code,401)
         self.empty()

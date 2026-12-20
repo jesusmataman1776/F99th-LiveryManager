@@ -219,7 +219,9 @@ class PublisherApp(tk.Tk):
 
     def finish_discord(self):
         if self.gate:
-            self.run_task(self.gate.finish,lambda _:self.status.set("Discord verified; uploader allowlist checked by server on submission."))
+            gate = self.gate
+            self.run_task(lambda: gate.finish("upload"),
+                          lambda _: self.status.set("Upload access verified. Submissions require moderation."))
 
     def logout_discord(self):
         gate=self.gate
