@@ -266,3 +266,8 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(self.finish(flow).status_code, 403)
         self.post_mock.assert_not_called()
+
+    def test_login_checks_f99th_squadron_guild(self):
+        self.session()
+        self.assertEqual(self.get_mock.call_args.args[0],
+                         "https://discord.com/api/v10/users/@me/guilds/302322959140519936/member")
